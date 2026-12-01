@@ -1,0 +1,18 @@
+# Converted locally from the user's own legal copy (never commit)
+game/data/
+# Downloaded local runtimes & binaries
+engine/
+.runtime/
+tools/venv/
+tools/downloads/
+game/addons/webrtc_native/lib/
+# Godot, Python, Node & build caches
+game/.godot/
+patcher/.godot/
+installer-logs/
+dist/
+__pycache__/
+*.pyc
+*.import
+server/worker/node_modules/
+server/worker/.wrangler/

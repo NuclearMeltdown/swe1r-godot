@@ -1,0 +1,458 @@
+extends Node
+signal language_changed(language: String)
+signal hd_models_changed(enabled: bool)
+## Registers the input map in code so it stays readable and versionable, and keeps the player's
+## settings (video, audio, bindings) in user://settings.cfg. Without that file nothing is touched.
+
+const SETTINGS := "user://settings.cfg"
+enum {KEY, BUTTON, AXIS}   # binding kinds
+
+const KEYS := {
+	"throttle": [KEY_W],
+	"brake": [KEY_S],
+	"steer_left": [KEY_A, KEY_LEFT],
+	"steer_right": [KEY_D, KEY_RIGHT],
+	"boost": [KEY_SPACE],
+	"repair": [KEY_R],
+	"taunt": [KEY_T],              # double-tap in a race; Sebulba also fires the flamejet
+	"slide": [KEY_CTRL],
+	"roll_left": [KEY_Z], "roll_right": [KEY_X],   # our default keys; the original's table not decoded
+	"nose_down": [KEY_SHIFT, KEY_UP],
+	"nose_up": [KEY_ALT, KEY_DOWN],
+	"respawn": [],                 # debug 'Snap' only; --test/--debug rebinds Backspace
+	"camera": [KEY_C],
+	"hud_mode": [KEY_TAB],      # input bit 0x40, CycleHudMode 0x45e1a0; PC key not decoded
+	"look_back": [KEY_Q],       # input bit 0x8; our default key, the original's table not decoded
+	"screenshot": [KEY_F12],
+	"free_left": [], "free_right": [], "free_up": [], "free_down": [],   # our free look, right stick
+}
+
+const PAD_BUTTONS := {
+	"throttle": [],
+	"brake": [],
+	"boost": [JOY_BUTTON_A],
+	"repair": [JOY_BUTTON_X],
+	"taunt": [JOY_BUTTON_RIGHT_STICK],
+	"slide": [JOY_BUTTON_LEFT_STICK],
+	"roll_left": [JOY_BUTTON_LEFT_SHOULDER],
+	"roll_right": [JOY_BUTTON_RIGHT_SHOULDER],
+	"respawn": [],
+	"camera": [JOY_BUTTON_Y],
+	"hud_mode": [JOY_BUTTON_DPAD_DOWN],
+	"look_back": [JOY_BUTTON_B],
+}
+
+const PAD_AXES := [
+	["steer_left", JOY_AXIS_LEFT_X, -1.0],
+	["steer_right", JOY_AXIS_LEFT_X, 1.0],
+	["nose_down", JOY_AXIS_LEFT_Y, -1.0],     # stick forward tips the nose down, like Up on the keys
+	["nose_up", JOY_AXIS_LEFT_Y, 1.0],
+	["throttle", JOY_AXIS_TRIGGER_RIGHT, 1.0],
+	["brake", JOY_AXIS_TRIGGER_LEFT, 1.0],
+	["free_left", JOY_AXIS_RIGHT_X, -1.0],
+	["free_right", JOY_AXIS_RIGHT_X, 1.0],
+	["free_up", JOY_AXIS_RIGHT_Y, -1.0],
+	["free_down", JOY_AXIS_RIGHT_Y, 1.0],
+]
+
+## Fixed pad buttons on top of Godot's ui actions (which come with keys only): A accepts,
+## B goes back, START pauses the race like Escape.
+const PAD_UI := {"ui_accept": JOY_BUTTON_A, "ui_cancel": JOY_BUTTON_B, "pause": JOY_BUTTON_START}
+const PAD_VERSION := 3   # new defaults follow the user's Xbox layout; keep existing custom bindings
+
+## Actions shown in the port's binding table; respawn and screenshot stay fixed.
+const BINDABLE := ["camera", "brake", "throttle", "boost", "slide", "repair",
+		"nose_up", "steer_left", "steer_right", "nose_down", "look_back", "roll_left", "roll_right", "taunt", "hud_mode"]
+const RESOLUTIONS := [Vector2i(1280, 720), Vector2i(1280, 800), Vector2i(1366, 768), Vector2i(1600, 900),
+		Vector2i(1920, 1080), Vector2i(2560, 1440), Vector2i(3840, 2160)]
+const FPS_CAPS := [0, 30, 60, 90, 120, 144, 165, 240]
+const ASPECT_MODES := ["AUTO", "4:3", "16:9", "21:9", "16:10"]
+const QUALITY_MODES := ["STEAM DECK", "BALANCED", "HIGH"]
+const DEFAULT_RES := Vector2i(1600, 900)
+const PAD_NAMES := {JOY_BUTTON_A: "A", JOY_BUTTON_B: "B", JOY_BUTTON_X: "X", JOY_BUTTON_Y: "Y",
+		JOY_BUTTON_LEFT_SHOULDER: "LB", JOY_BUTTON_RIGHT_SHOULDER: "RB", JOY_BUTTON_BACK: "BACK",
+		JOY_BUTTON_START: "START", JOY_BUTTON_LEFT_STICK: "LS", JOY_BUTTON_RIGHT_STICK: "RS",
+		JOY_BUTTON_DPAD_UP: "UP", JOY_BUTTON_DPAD_DOWN: "DOWN", JOY_BUTTON_DPAD_LEFT: "LEFT",
+		JOY_BUTTON_DPAD_RIGHT: "RIGHT", JOY_BUTTON_GUIDE: "GUIDE"}
+const AXIS_NAMES := ["LS LEFT", "LS RIGHT", "LS UP", "LS DOWN", "RS LEFT", "RS RIGHT", "RS UP",
+		"RS DOWN", "LT", "LT", "RT", "RT"]   # by axis * 2 + (value > 0)
+
+## The original's audio page (defaults 0x422100: effects 0xe1, music 0xc8 of 255); spatial and
+## doppler are on here, the original starts with 3D off. Master is ours (the Master bus).
+const DEFAULT_AUDIO := {on = true, master = 100, sfx = 88, music = 78, gain = 100, hires = true, voices = true,
+		race_music = 1, spatial = true, doppler = true}   # race_music: 0 off, 1 original, 2 duel
+
+var resolution := Vector2i.ZERO  # 3D render resolution; ZERO = the window's own
+var fullscreen := false          # a borderless window over the whole screen
+var window_size := DEFAULT_RES   # the window's size when not fullscreen
+var vsync := true
+var fps_cap := 60               # 0 = unlimited
+var lensflare := true
+var aspect_mode := 0           # AUTO follows the window; fixed modes preserve their ratio with bars
+var graphics_quality := 1
+var hd_models := true
+var hd_ui := true
+var audio := DEFAULT_AUDIO.duplicate()
+var language := "en"
+const LANGUAGE_LABELS := {"en":"ENGLISH","de":"DEUTSCH"}
+
+
+var debug_bindings := false
+var _ready_done := false
+
+
+func _ready() -> void:
+	debug_bindings = OS.get_cmdline_user_args().has("--debug") or OS.get_cmdline_user_args().has("--test")
+	language = "de" if OS.get_locale_language() == "de" and Ui320.available_languages().has("de") else "en"
+	_apply_window_icon()
+	for action in KEYS:
+		_ensure(action)
+	_ensure("pause")
+	InputMap.action_add_event("pause", key(KEY_ESCAPE))
+	for action in PAD_UI:
+		InputMap.action_add_event(action, pad_button(PAD_UI[action]))
+	default_bindings(false)
+	default_bindings(true)
+	for bus in ["Voice", "Sfx3D"]:
+		AudioServer.add_bus()
+		AudioServer.set_bus_name(AudioServer.bus_count - 1, bus)
+	get_window().size_changed.connect(_render_scale)
+	if OS.get_environment("SteamDeck") == "1" or OS.get_cmdline_user_args().has("--steam-deck"):
+		fullscreen = true
+		window_size = Vector2i(1280, 800)
+		fps_cap = 90
+		aspect_mode = 4
+		graphics_quality = 0
+	_load()
+	set_language(language)
+	# Explicit launch options override the saved video values for this run, without saving them.
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--language="):
+			set_language(arg.trim_prefix("--language=").to_lower())
+		if arg.begins_with("--window="):
+			var dimensions := arg.trim_prefix("--window=").split("x")
+			if dimensions.size() == 2 and dimensions[0].is_valid_int() and dimensions[1].is_valid_int():
+				window_size = Vector2i(clampi(dimensions[0].to_int(), 640, 7680), clampi(dimensions[1].to_int(), 480, 4320))
+				fullscreen = false
+				get_window().mode = Window.MODE_WINDOWED
+				get_window().size = window_size
+		if arg.begins_with("--quality="):
+			var quality := QUALITY_MODES.find(arg.trim_prefix("--quality=").replace("-", " ").to_upper())
+			if quality >= 0: graphics_quality = quality
+		if arg.begins_with("--fps=") and arg.trim_prefix("--fps=").is_valid_int():
+			fps_cap = clampi(arg.trim_prefix("--fps=").to_int(), 0, 1000)
+		if arg == "--no-vsync": vsync = false
+		if arg.begins_with("--aspect="):
+			var aspect := ASPECT_MODES.find(arg.trim_prefix("--aspect=").to_upper())
+			if aspect >= 0: aspect_mode = aspect
+		if arg == "--no-hd":
+			hd_models = false
+			hd_ui = false
+		if arg == "--no-hd-models": hd_models = false
+		if arg == "--no-hd-ui": hd_ui = false
+	apply_hd()
+	apply_video.call_deferred()
+
+
+## Puts the default keys (pad false) or controller bindings (pad true) back.
+func default_bindings(pad: bool) -> void:
+	for action in KEYS:
+		for e: InputEvent in InputMap.action_get_events(action):
+			if (kind_of(e) != KEY) == pad:
+				InputMap.action_erase_event(action, e)
+	if pad:
+		for action in PAD_BUTTONS:
+			for b in PAD_BUTTONS[action]:
+				InputMap.action_add_event(action, pad_button(b))
+		for a in PAD_AXES:
+			InputMap.action_add_event(a[0], pad_axis(a[1], a[2]))
+	else:
+		for action in KEYS:
+			for code in KEYS[action]:
+				InputMap.action_add_event(action, key(code))
+	if debug_bindings:
+		# Original 'Snap' debug command only; a release build has no respawn key.
+		if pad:
+			InputMap.action_add_event("respawn", pad_button(JOY_BUTTON_BACK))
+		else:
+			InputMap.action_add_event("respawn", key(KEY_BACKSPACE))
+
+
+static func kind_of(e: InputEvent) -> int:
+	return KEY if e is InputEventKey else BUTTON if e is InputEventJoypadButton else AXIS
+
+
+func bindings(action: String, kind: int) -> Array:
+	return InputMap.action_get_events(action).filter(func(e: InputEvent) -> bool:
+		return kind_of(e) == kind)
+
+
+## Binds e to action in slot (−1: as its only binding of that kind; e null clears the slot);
+## any other action loses e.
+func set_binding(action: String, kind: int, slot: int, e: InputEvent) -> void:
+	if e:
+		for a in BINDABLE:
+			for o: InputEvent in bindings(a, kind):
+				if o.is_match(e, true):
+					InputMap.action_erase_event(a, o)
+	var cur := bindings(action, kind)
+	for o in cur:
+		InputMap.action_erase_event(action, o)
+	if slot < 0:
+		cur = [e]
+	elif slot < cur.size():
+		cur[slot] = e
+	else:
+		cur.append(e)
+	for o in cur:
+		if o:
+			InputMap.action_add_event(action, o)
+
+
+static func key(code: int) -> InputEventKey:
+	var k := InputEventKey.new()
+	k.physical_keycode = code as Key
+	return k
+
+
+static func pad_button(b: int) -> InputEventJoypadButton:
+	var jb := InputEventJoypadButton.new()
+	jb.button_index = b as JoyButton
+	return jb
+
+
+static func pad_axis(axis: int, sign_: float) -> InputEventJoypadMotion:
+	var m := InputEventJoypadMotion.new()
+	m.axis = axis as JoyAxis
+	m.axis_value = signf(sign_)
+	return m
+
+
+static func event_name(e: InputEvent) -> String:
+	if e is InputEventKey:
+		var code := DisplayServer.keyboard_get_keycode_from_physical(e.physical_keycode)
+		return OS.get_keycode_string(code if code else e.physical_keycode).to_upper()
+	if e is InputEventJoypadButton:
+		return PAD_NAMES.get(e.button_index, "B%d" % e.button_index)
+	if e is InputEventJoypadMotion:
+		var i: int = e.axis * 2 + int(e.axis_value > 0.0)
+		return AXIS_NAMES[i] if i < AXIS_NAMES.size() else "AXIS %d" % e.axis
+	return ""
+
+
+## swrRace_UpdatePlayerControl 0x46bec0: `swrRace_ThrottleInput` is the analog throttle axis;
+## a deflected axis sets swrScore.flag bit 8. Keyboard throttle is digital and clears it.
+static func throttle_axis_active() -> bool:
+	var axes: Array[int] = []
+	for e in InputMap.action_get_events("throttle"):
+		if e is InputEventJoypadMotion:
+			axes.append(e.axis)
+	if axes.is_empty():
+		return false
+	for pad in Input.get_connected_joypads():
+		for axis in axes:
+			if absf(Input.get_joy_axis(pad, axis)) > 0.2:
+				return true
+	return false
+
+
+## ZERO (the window's own), then the render resolutions up to the screen's.
+func resolutions() -> Array:
+	var screen := DisplayServer.screen_get_size()
+	return [Vector2i.ZERO] + RESOLUTIONS.filter(func(r: Vector2i) -> bool: return r.y <= screen.y)
+
+
+func apply_video() -> void:
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if vsync else DisplayServer.VSYNC_DISABLED)
+	Engine.max_fps = fps_cap
+	var w := get_window()
+	if aspect_mode == 0:
+		w.content_scale_size = Vector2i.ZERO
+		w.content_scale_mode = Window.CONTENT_SCALE_MODE_DISABLED
+	else:
+		var ratios := [0.0, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0, 16.0 / 10.0]
+		w.content_scale_size = Vector2i(roundi(900.0 * ratios[clampi(aspect_mode, 1, ratios.size() - 1)]), 900)
+		w.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
+		w.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
+	w.msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][graphics_quality]
+	RenderingServer.directional_shadow_atlas_set_size([1024, 2048, 4096][graphics_quality], false)
+	var scene := get_tree().current_scene
+	if scene:
+		Scenery.apply_quality(scene)
+	if fullscreen:
+		w.mode = Window.MODE_FULLSCREEN   # borderless, not exclusive
+	elif w.mode != Window.MODE_WINDOWED:
+		var size := window_size   # leaving fullscreen reports the screen's size first
+		w.mode = Window.MODE_WINDOWED
+		w.size = size
+		w.move_to_center()
+	_render_scale()
+	_apply_window_icon()
+
+
+func _apply_window_icon() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if OS.get_name() == "Windows" and FileAccess.file_exists("res://data/application.ico"):
+		DisplayServer.set_native_icon("res://data/application.ico")
+	if FileAccess.file_exists("res://data/application.png"):
+		var res := ResourceLoader.load("res://data/application.png")
+		var img: Image = res.get_image() if res is Texture2D else Image.load_from_file("res://data/application.png")
+		if img != null and not img.is_empty():
+			DisplayServer.set_icon(img)
+
+
+## The 3D picture renders at the chosen resolution and is scaled to the window; the menus stay sharp.
+func _render_scale() -> void:
+	var w := get_window()
+	if not fullscreen and w.mode == Window.MODE_WINDOWED:
+		window_size = w.size
+	var s := 1.0 if resolution == Vector2i.ZERO else float(resolution.y) / maxf(w.size.y, 1.0)
+	if graphics_quality == 0 and resolution == Vector2i.ZERO:
+		s = 0.85
+	w.scaling_3d_scale = clampf(s, 0.25, 2.0)
+
+
+func apply_audio() -> void:
+	AudioServer.set_bus_mute(0, not audio.on)
+	AudioServer.set_bus_volume_db(0, linear_to_db(maxf(audio.master / 100.0, 0.0001)))
+	Sfx.sfx_volume = audio.sfx / 100.0
+	Sfx.music_volume = audio.music / 100.0
+	AudioServer.set_bus_mute(AudioServer.get_bus_index("Voice"), not audio.voices)
+	AudioServer.set_bus_volume_db(AudioServer.get_bus_index("Sfx3D"), linear_to_db(maxf(audio.gain / 100.0, 0.001)))
+
+
+func apply_hd() -> void:
+	var models_changed := OrigModel.use_hd_models != hd_models
+	var ui_changed := Ui320.use_hd_ui != hd_ui
+	OrigModel.use_hd_models = hd_models
+	Ui320.use_hd_ui = hd_ui
+	if ui_changed:
+		Ui320.reload_hd_ui()
+	if models_changed:
+		hd_models_changed.emit(hd_models)
+
+
+func snapshot() -> Dictionary:
+	var d := {resolution = resolution, fullscreen = fullscreen, vsync = vsync, fps_cap = fps_cap,
+			lensflare = lensflare, aspect_mode = aspect_mode,
+			graphics_quality = graphics_quality, hd_models = hd_models, hd_ui = hd_ui,
+			audio = audio.duplicate(), language = language, events = {}}
+	for a in KEYS:
+		d.events[a] = InputMap.action_get_events(a)
+	return d
+
+
+func restore(d: Dictionary) -> void:
+	var video: bool = d.resolution != resolution or d.fullscreen != fullscreen or d.vsync != vsync \
+			or d.fps_cap != fps_cap or int(d.get("aspect_mode", 0)) != aspect_mode \
+			or int(d.get("graphics_quality", 1)) != graphics_quality
+	resolution = d.resolution
+	fullscreen = d.fullscreen
+	vsync = d.vsync
+	fps_cap = d.fps_cap
+	lensflare = d.lensflare
+	aspect_mode = clampi(int(d.get("aspect_mode", 0)), 0, ASPECT_MODES.size() - 1)
+	graphics_quality = clampi(int(d.get("graphics_quality", 1)), 0, QUALITY_MODES.size() - 1)
+	hd_models = bool(d.get("hd_models", hd_models))
+	hd_ui = bool(d.get("hd_ui", hd_ui))
+	audio = d.audio.duplicate()
+	set_language(str(d.get("language",language)))
+	for a in d.events:
+		InputMap.action_erase_events(a)
+		for e: InputEvent in d.events[a]:
+			InputMap.action_add_event(a, e)
+	if video:
+		apply_video()
+	apply_hd()
+	apply_audio()
+
+
+func set_language(value: String) -> void:
+	if Ui320.set_language(value):
+		language = value
+		language_changed.emit(language)
+
+
+func save(path := SETTINGS) -> void:
+	var c := ConfigFile.new()
+	c.set_value("interface","language",language)
+	c.set_value("video", "render_resolution", resolution)
+	c.set_value("video", "fullscreen", fullscreen)
+	c.set_value("video", "window_size", window_size)
+	c.set_value("video", "vsync", vsync)
+	c.set_value("video", "fps_cap", fps_cap)
+	c.set_value("video", "lensflare", lensflare)
+	c.set_value("video", "aspect_mode", aspect_mode)
+	c.set_value("video", "graphics_quality", graphics_quality)
+	c.set_value("video", "hd_models", hd_models)
+	c.set_value("video", "hd_ui", hd_ui)
+	for k in audio:
+		c.set_value("audio", k, audio[k])
+	for a in BINDABLE:
+		c.set_value("keys", a, bindings(a, KEY).map(func(e: InputEventKey) -> int: return e.physical_keycode))
+		c.set_value("pad", a, (bindings(a, BUTTON) + bindings(a, AXIS)).map(_pad_code))
+	c.set_value("pad", "version", PAD_VERSION)
+	c.save(path)
+
+
+func _load(path := SETTINGS) -> void:
+	var c := ConfigFile.new()
+	if c.load(path) != OK:
+		return
+	var requested_language: String = c.get_value("interface","language",language)
+	set_language(requested_language if Ui320.available_languages().has(requested_language) else "en")
+	var old: Vector2i = c.get_value("video", "resolution", DEFAULT_RES)   # the old window size, ZERO = fullscreen
+	resolution = c.get_value("video", "render_resolution", Vector2i.ZERO)
+	fullscreen = c.get_value("video", "fullscreen", old == Vector2i.ZERO or old == DisplayServer.screen_get_size())
+	window_size = c.get_value("video", "window_size", old if old != Vector2i.ZERO else DEFAULT_RES)
+	vsync = c.get_value("video", "vsync", true)
+	fps_cap = c.get_value("video", "fps_cap", fps_cap)
+	lensflare = c.get_value("video", "lensflare", true)
+	aspect_mode = clampi(int(c.get_value("video", "aspect_mode", aspect_mode)), 0, ASPECT_MODES.size() - 1)
+	graphics_quality = clampi(int(c.get_value("video", "graphics_quality", graphics_quality)), 0, QUALITY_MODES.size() - 1)
+	hd_models = bool(c.get_value("video", "hd_models", hd_models))
+	hd_ui = bool(c.get_value("video", "hd_ui", hd_ui))
+	audio.master = roundi(c.get_value("audio", "volume", 1.0) * 100.0)   # the old master volume
+	for k in audio:
+		audio[k] = c.get_value("audio", k, audio[k])
+	if audio.race_music is bool:                  # before the duel mode it was a toggle
+		audio.race_music = 1 if audio.race_music else 0
+	var old_pad: bool = c.get_value("pad", "version", 1) < 2
+	for a in BINDABLE:
+		if c.has_section_key("keys", a):
+			for e in bindings(a, KEY):
+				InputMap.action_erase_event(a, e)
+			for code: int in c.get_value("keys", a):
+				InputMap.action_add_event(a, key(code))
+		if c.has_section_key("pad", a):
+			for e in bindings(a, BUTTON) + bindings(a, AXIS):
+				InputMap.action_erase_event(a, e)
+			for code: int in c.get_value("pad", a):
+				if old_pad and (code == 102 or code == 103):   # left stick up/down swap sides
+					code = 205 - code
+				InputMap.action_add_event(a, pad_button(code) if code < 100 else
+						pad_axis((code - 100) >> 1, 1.0 if code & 1 else -1.0))
+	apply_video.call_deferred()
+	apply_audio()
+
+
+## Buttons as their index, axes as 100 + axis * 2 + (positive).
+static func _pad_code(e: InputEvent) -> int:
+	if e is InputEventJoypadButton:
+		return e.button_index
+	return 100 + e.axis * 2 + int(e.axis_value > 0.0)
+
+
+## F12 saves the current frame to user://screenshots, anywhere in the game.
+func _input(event: InputEvent) -> void:
+	if event.is_action_pressed("screenshot") and not event.is_echo():
+		DirAccess.make_dir_recursive_absolute("user://screenshots")
+		var path := "user://screenshots/%s.png" % Time.get_datetime_string_from_system().replace(":", "-")
+		get_viewport().get_texture().get_image().save_png(path)
+		print("screenshot: ", ProjectSettings.globalize_path(path))
+
+
+func _ensure(action: String) -> void:
+	if not InputMap.has_action(action):
+		InputMap.add_action(action, 0.15)

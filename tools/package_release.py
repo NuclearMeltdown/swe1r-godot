@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Build clean, asset-free release archives for swe1r-godot (Windows x64 ZIP and Linux x86_64 tar.gz).
+
+Windows ZIP includes portable Godot 4.7.2 + Win64 WebRTC native DLLs + Launcher.bat.
+Linux/Steam Deck tar.gz includes Linux x86_64 WebRTC .so libraries + Launcher.sh / Play.sh / SteamDeck-Einrichten.sh.
+Both contain ZERO original LucasArts assets/code, ZERO pre-bundled HD packs (optional via GUI checkbox),
+and ZERO personal local paths.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import tarfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TOP = "swe1r-godot"
+
+COMMON_ROOT_FILES = [
+    ".gitignore",
+    "LICENSE",
+    "README.md",
+]
+
+WIN_ROOT_FILES = [
+    "Launcher.bat",
+    "Patcher.bat",
+    "Setup.bat",
+    "Einrichten.bat",
+    "Play.bat",
+    "Spielen.bat",
+    "Editor.bat",
+]
+
+LINUX_ROOT_FILES = [
+    "Launcher.sh",
+    "Play.sh",
+    "SteamDeck-Einrichten.sh",
+    "docs/steam-deck.md",
+]
+
+WIN_ENGINE_FILES = [
+    "engine/._sc_",
+    "engine/Godot_v4.7.2-stable_win64.exe",
+    "engine/Godot_v4.7.2-stable_win64_console.exe",
+]
+
+PATCHER_FILES = [
+    "patcher/project.godot",
+    "patcher/main.tscn",
+    "patcher/main.gd",
+    "patcher/main.gd.uid",
+]
+
+SERVER_FILES = [
+    "server/worker/package.json",
+    "server/worker/package-lock.json",
+    "server/worker/README.md",
+    "server/worker/wrangler.toml",
+    "server/worker/src/index.js",
+    "server/worker/test/smoke.mjs",
+]
+
+TOOLS_ALLOW = [
+    "requirements.txt",
+    "de_taunts.json",
+    "pc_sprite_slots.json",
+    "pc_ui_layout.json",
+    "bootstrap.py",
+    "exe_compat.py",
+    "convert_videos.ps1",
+    "convert_znm.py",
+    "setup_data.py",
+    "install_port.py",
+    "import_hd.py",
+    "import_saves.py",
+    "package_deck.py",
+    "package_dev.py",
+    "package_release.py",
+    "export_public_repo.py",
+    "extract_ambient.py",
+    "extract_hangar.py",
+    "extract_icon.py",
+    "extract_lightstreaks.py",
+    "extract_poddata.py",
+    "extract_racers.py",
+    "extract_taunts.py",
+    "extract_upgrades.py",
+    "import_de_taunts.py",
+    "import_fonts.py",
+    "import_model.py",
+    "import_sounds.py",
+    "import_sprites.py",
+    "import_texts.py",
+    "import_track.py",
+    "display_pod.py",
+    "model_data.py",
+    "sprite_slots.py",
+    "text_ids.py",
+    "ui_native.py",
+    "tests/test_import_texts.py",
+    "tests/test_installer.py",
+]
+
+FORBIDDEN_PARTS = {
+    ".godot",
+    "editor_data",
+    "venv",
+    "node_modules",
+    ".wrangler",
+    "SW_RACER_RE",
+    "downloads",
+    "fixtures",
+    "__pycache__",
+    "data",
+}
+
+FORBIDDEN_EXTS = {".sav", ".dat", ".wav", ".mp3", ".ogv", ".import", ".bin", ".7z", ".zip"}
+
+TEXT_EXTS = {
+    ".py", ".gd", ".tscn", ".md", ".bat", ".sh", ".json", ".js",
+    ".toml", ".txt", ".gdshader", ".gdshaderinc", ".gdextension", ".uid", ".ps1",
+}
+TEXT_NAMES = {"project.godot", ".gitignore", "LICENSE"}
+PRIVACY_NEEDLES_HEX = ("616c6578616e646572", "616c657868", "6869727468", "676d61696c")
+PRIVACY_RE = re.compile("|".join(bytes.fromhex(h).decode() for h in PRIVACY_NEEDLES_HEX), re.IGNORECASE)
+
+
+def require_file(rel: str) -> Path:
+    p = ROOT / rel
+    if not p.is_file():
+        raise FileNotFoundError(f"Required package file missing: {rel}")
+    return p
+
+
+def is_allowed_webrtc(rel: str, target_os: str) -> bool:
+    if not rel.startswith("game/addons/webrtc_native/"):
+        return False
+    if "/lib/" not in rel:
+        return True
+    name = Path(rel).name
+    if target_os == "windows":
+        return name.startswith("libwebrtc_native.windows.") and name.endswith(".dll")
+    if target_os == "linux":
+        return name.startswith("libwebrtc_native.linux.") and name.endswith(".x86_64.so")
+    return False
+
+
+def collect_files(target_os: str) -> list[Path]:
+    out: list[Path] = []
+    root_list = list(COMMON_ROOT_FILES) + (WIN_ROOT_FILES + WIN_ENGINE_FILES if target_os == "windows" else LINUX_ROOT_FILES)
+    for rel in root_list + PATCHER_FILES + SERVER_FILES:
+        out.append(require_file(rel))
+
+    out.append(require_file("game/project.godot"))
+    for sub in ["game/scenes", "game/scripts", "game/shaders", "game/addons/webrtc_native"]:
+        base = ROOT / sub
+        for path in sorted(base.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            if path.suffix == ".import" or "__pycache__" in path.parts:
+                continue
+            if sub == "game/addons/webrtc_native" and not is_allowed_webrtc(rel, target_os):
+                continue
+            out.append(path)
+
+    for rel in TOOLS_ALLOW:
+        out.append(require_file(f"tools/{rel}"))
+
+    return out
+
+
+def validate_entry(path: Path, target_os: str) -> None:
+    rel = path.relative_to(ROOT).as_posix()
+    parts = set(Path(rel).parts)
+    bad = parts & FORBIDDEN_PARTS
+    if bad:
+        raise ValueError(f"Forbidden directory component {bad} in {rel}")
+    ext = path.suffix.lower()
+    if ext in FORBIDDEN_EXTS:
+        raise ValueError(f"Forbidden file extension {ext} in {rel}")
+    if ext == ".exe" and not (target_os == "windows" and rel in WIN_ENGINE_FILES):
+        raise ValueError(f"Unexpected executable in {target_os} package: {rel}")
+    if ext in TEXT_EXTS or path.name in TEXT_NAMES:
+        text = path.read_text(encoding="utf-8", errors="strict")
+        m = PRIVACY_RE.search(text)
+        if m:
+            raise ValueError(f"Personal reference {m.group(0)!r} found in {rel}")
+
+
+def build_zip(output: Path) -> dict:
+    paths = collect_files("windows")
+    for p in paths:
+        validate_entry(p, "windows")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(output.suffix + ".part")
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for p in paths:
+            rel = p.relative_to(ROOT).as_posix()
+            zf.write(p, f"{TOP}/{rel}")
+    tmp.replace(output)
+    return {"output": str(output), "files": len(paths), "bytes": output.stat().st_size}
+
+
+def build_linux_tarball(output: Path) -> dict:
+    paths = collect_files("linux")
+    for p in paths:
+        validate_entry(p, "linux")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(output.suffix + ".part")
+    manifest: dict[str, str] = {}
+    with tarfile.open(tmp, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+        for p in paths:
+            rel = p.relative_to(ROOT).as_posix()
+            data = p.read_bytes()
+            if p.suffix == ".sh":
+                data = data.replace(b"\r\n", b"\n")
+            entry = tarfile.TarInfo(f"{TOP}/{rel}")
+            entry.size = len(data)
+            entry.mode = 0o755 if p.suffix == ".sh" else 0o644
+            tar.addfile(entry, io.BytesIO(data))
+            manifest[rel] = hashlib.sha256(data).hexdigest()
+        mf_bytes = json.dumps({"format": 2, "original_game_assets": False, "sha256": manifest}, indent=2).encode("utf-8")
+        mf_entry = tarfile.TarInfo(f"{TOP}/installer-manifest.json")
+        mf_entry.size = len(mf_bytes)
+        mf_entry.mode = 0o644
+        tar.addfile(mf_entry, io.BytesIO(mf_bytes))
+    tmp.replace(output)
+    return {"output": str(output), "files": len(paths), "bytes": output.stat().st_size}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=["win64", "linux", "all"], default="all")
+    parser.add_argument("--version", default="v0.1.0-preview")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+
+    out_dir = args.out_dir.resolve()
+    if args.platform in ("win64", "all"):
+        res_win = build_zip(out_dir / f"swe1r-godot-{args.version}-win64.zip")
+        print(f"win64 : {res_win['output']} ({res_win['files']} files, {res_win['bytes'] / 1048576:.2f} MiB)")
+    if args.platform in ("linux", "all"):
+        res_lin = build_linux_tarball(out_dir / f"swe1r-godot-{args.version}-linux-x86_64.tar.gz")
+        print(f"linux : {res_lin['output']} ({res_lin['files']} files, {res_lin['bytes'] / 1048576:.2f} MiB)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

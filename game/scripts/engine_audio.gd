@@ -1,0 +1,404 @@
+class_name EngineAudio
+extends Node3D
+## One pod's engine sound, and for the local pod the track's ambient zones.
+## The local racer (swrRace_PlayEngineSounds 0x46d7a0) loops one sound per gear, centred: the
+## software mixer takes the player's own engine ids even with 3D sound on (swrSound_PlaySpatial
+## 0x426d80). Other racers (swrRace_UpdateEngineSound 0x470a40) loop one sound per pod while
+## within 500 units of the camera ([racer+0x1998] = DistanceToNearestViewportCamera).
+## Spatial sounds: the software path fades linearly from the near to the far distance and pans
+## by ±45/64; with 3D sound on the 3D voice (here AudioStreamPlayer3D, Doppler optional) takes it.
+
+const GEAR_T := [0.0, 0.25, 0.5, 0.75, 1.0]       # 0x4c7a70
+const GEAR_P := [0.10, 0.18, 0.25, 0.25]          # 0x4c7a88: each gear's pitch pair, averaged
+const PLAYER_GAIN := 0.7                           # UpdateEngineSound passes 0.7
+const HEAR := 500.0                                # other pods: camera distance, units
+const OTHER_NEAR := 100.0                          # full-volume proximity for rival engines (chase cam offset)
+const OTHER_GAIN := 1.25                           # rival engine presence above local dual-layer engine
+const NEAR := 10.0                                 # their PlaySpatialRange distances
+const FAR := 5000.0
+const SCRAPE_VOICES := 3                           # overlapping 0x3c pool for 0.50..0.75s native cadence
+
+static var _ambient: Dictionary = {}
+static var _scrape_voice: AudioStreamPlayer3D      # most recently started scrape voice
+static var _scrape_voices: Array[AudioStreamPlayer3D] = []
+static var _scrape_owners: Array = []
+static var _scrape_cd := 0.0                       # [0x50cb14] global 0.50..0.75s scrape cooldown
+static var _scrape_step_frame := -1
+
+var pod: Pod
+var planet := -1
+var track := 0
+var _main: AudioStreamPlayer
+var _main_id := -1
+var _thr: AudioStreamPlayer
+var _far: AudioStreamPlayer3D
+var _gear := 0
+var _fade := 1.0          # 0x4c7a58: brake one-shots
+var _boost_played := false  # [0x50cb00]
+var _boosting_before := false
+var _pitch_base := 1.0
+var _zones: Array = []
+var _shot_t := 0.0        # next random ambient one-shot
+var _thunder_t := 0.0
+var _spatial := false
+var _burn_t := 0.0
+var _repair_t := 0.0
+var _repair_clean := 0.0
+var _burn_gap := INF
+var _repair_gap := INF
+var _replica_repairing := false
+var _replica_burning := false
+var _far_prev_dist := -1.0
+var _far_doppler := 1.0
+
+
+func _ready() -> void:
+	pod = get_parent() as Pod
+	_spatial = pod.ai or bool(pod.get_meta("remote_audio", false))
+	pod.exploded.connect(_blowout)
+	pod.crashed.connect(_crash)
+	# 0.75 + 0.5 · (1 − (bump mass − 50) / 23), from the pod's handling row
+	_pitch_base = 0.75 + 0.5 * (1.0 - ((pod.stats.bump_mass if pod.stats else 50.0) - 50.0) / 23.0)
+	if _spatial:
+		_far = AudioStreamPlayer3D.new()
+		_far.bus = &"Sfx3D"
+		_far.max_distance = HEAR * Pod.UNIT
+		_far.unit_size = NEAR * Pod.UNIT
+		add_child(_far)
+		return
+	_main = AudioStreamPlayer.new()
+	_thr = AudioStreamPlayer.new()
+	add_child(_main)
+	add_child(_thr)
+	if _ambient.is_empty():
+		var a: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/sounds/ambient.json"))
+		if a is Dictionary:
+			_ambient = a
+	if planet >= 0 and not _ambient.is_empty():
+		_zones = _ambient.track3.get(str(planet), []) if track >= 3 \
+				else (_ambient.sets[planet * 3 + track] if planet * 3 + track < 24 else [])
+	_shot_t = randf() * 10.0 + 5.0
+	_thunder_t = randf() * 20.0 + 10.0
+
+
+func _process(dt: float) -> void:
+	if get_tree().paused:
+		return
+	if _far:
+		_other(dt)
+	else:
+		_local(dt)
+		_alerts(dt)
+		_ambience(dt)
+	_scrapes(dt)
+	_replica_voices()
+
+
+func _local(dt: float) -> void:
+	if pod.locked:                       # not racing yet ((flags0 & 0xf) != 2)
+		_gear = 0
+		_fade = 1.0
+		_boost_played = false
+	var r := pod.speed_value / maxf(pod.stats.max_speed if pod.stats else 490.0, 1.0)
+	var g := _gear
+	if r < maxf(GEAR_T[g] - 0.1, 0.0):
+		_gear -= 1
+	if r > GEAR_T[g + 1] + 0.1:
+		_gear += 1
+	_gear = clampi(_gear, 0, 3)
+	var id := 0xaa + _gear
+	var p: float = _pitch_base * GEAR_P[_gear]
+	if pod.exploding:
+		p *= 1.5
+	elif pod.airborne:
+		id = 0xaf
+		p = 0.25
+	var silent := pod.dead or pod.respawn_pending or pod.out
+	if silent:
+		_stop(_main)
+	else:
+		_loop(_main, id, p, PLAYER_GAIN)
+		_main_id = id
+	if not pod.start_boost:
+		_boost_played = false
+	if pod.start_boost and not _boost_played:
+		_boost_played = true
+		# 0x46da4c PlayEngineSounds + 0x426d95 local bypass: 0x72 plays centered 2D, pitch 0.25, gain PLAYER_GAIN.
+		Sfx.play(0x72, 7, 0.25, PLAYER_GAIN)
+	elif pod.boosting and not _boosting_before:
+		# 0x46bdd8 BoostCharge + 0x426d95 local bypass: 0x72 plays centered 2D, pitch 0.18..0.28, gain 1.0.
+		Sfx.play(0x72, 7, 0.18 + 0.1 * randf(), 1.0)
+	_boosting_before = pod.boosting
+	# throttle layer, single local player
+	if pod.throttle > 0.5 and not silent:
+		_loop(_thr, 0xae, _pitch_base * 0.2, 0.91 * (0.3 if pod.airborne else 1.0))
+	else:
+		_stop(_thr)
+	if pod.braking:
+		if not silent and _fade >= 1.0:
+			Sfx.play(0x80, 6, _pitch_base * 0.25, PLAYER_GAIN)
+		_fade = maxf(_fade - dt, 0.0)
+	else:
+		if not silent and _fade <= 0.0:
+			Sfx.play(0x7f, 6, _pitch_base * 0.25, PLAYER_GAIN)
+		_fade = minf(_fade + dt, 1.0)
+	if _gear > g and not silent:
+		Sfx.play(0x7a, 6, _pitch_base * (randf() * 0.1 + 0.15), (randf() * 0.3 + 0.5) * PLAYER_GAIN)
+
+
+func _other(dt: float = 1.0 / 60.0) -> void:
+	var cam := get_viewport().get_camera_3d()
+	var d := global_position.distance_to(cam.global_position) / Pod.UNIT if cam else INF
+	if pod.out or pod.dead or pod.respawn_pending or d >= HEAR:
+		_far_prev_dist = -1.0
+		_far_doppler = 1.0
+		if _far.playing:
+			_far.stop()
+		return
+	var id := 0xa6 + (maxi(pod.pilot, 0) & 1)
+	var t := clampf((d - OTHER_NEAR) / (HEAR - OTHER_NEAR), 0.0, 1.0)
+	var gain := Sfx.gain_of(id, OTHER_GAIN) * (1.0 - t)
+	var spatial: bool = Controls.audio.spatial
+	# Use manual linear rolloff over OTHER_NEAR..HEAR (matching swrSound_PlaySpatial 0x426ecc
+	# without Godot's unit_size=0.2m attenuation crushing nearby enemy engines), while keeping
+	# 3D stereo panning and a gentle clamped manual radial Doppler shift strictly on rival engines.
+	_far.attenuation_model = AudioStreamPlayer3D.ATTENUATION_DISABLED
+	_far.panning_strength = 1.0 if spatial else 45.0 / 64.0
+	_far.doppler_tracking = AudioStreamPlayer3D.DOPPLER_TRACKING_DISABLED
+	if cam:
+		cam.doppler_tracking = Camera3D.DOPPLER_TRACKING_DISABLED
+	if gain <= 0.0:
+		_far_prev_dist = -1.0
+		_far_doppler = 1.0
+		_far.stop()
+		return
+	if spatial and Controls.audio.doppler:
+		if _far_prev_dist >= 0.0 and dt > 0.0001:
+			var v_rel := clampf((_far_prev_dist - d) / dt, -800.0, 800.0)
+			var target_d := clampf(1.0 + v_rel / 3500.0, 0.88, 1.12)
+			_far_doppler = lerpf(_far_doppler, target_d, minf(dt * 10.0, 1.0))
+	else:
+		_far_doppler = 1.0
+	_far_prev_dist = d
+	_far.volume_db = linear_to_db(gain)
+	_far.pitch_scale = Sfx.pitch_of(lerpf(0.20, 0.28, clampf(pod.speed_value / 650.0, 0.0, 1.0))) * _far_doppler
+	if not _far.playing:
+		_far.stream = Sfx.stream_of(id, true)
+		_far.play()
+
+
+## InRaceEngineUI 0x461e6d: burning engines start sound87 and keep86 after1.8s;
+## repair starts85 and keeps 75 after1.8s (0x461fc4; the EXE's own bank request).
+## Start sounds rearm after a2s interruption. Temperature alarm83 is stronger below20,
+## softer below50, while boosting. These are the source bank slots.
+func _alerts(dt: float) -> void:
+	if pod.locked or pod.dead or pod.out:
+		_burn_t = 0.0
+		_repair_t = 0.0
+		_repair_clean = 0.0
+		_burn_gap = INF
+		_repair_gap = INF
+		return
+	var burning := false
+	var spraying := false
+	for s in pod.status:
+		burning = burning or s & 8 != 0
+		spraying = spraying or s & 0x14 != 0
+	if burning:
+		if _burn_gap > 2.0:
+			Sfx.play(0x87, 7, 0.25, 1.0)
+			_burn_t = 0.0
+		_burn_gap = 0.0
+		_burn_t += dt
+		if _burn_t > 1.8:
+			Sfx.keep(0x86, 6, 0.25, 1.0)
+	else:
+		_burn_gap += dt
+	if pod.boosting and pod.heat < 50.0:
+		Sfx.keep(0x83, 7, 0.3 if pod.heat < 20.0 else 0.2, 0.75 if pod.heat < 20.0 else 0.5)
+	if pod.repair_held and spraying:
+		if _repair_gap > 2.0:
+			Sfx.play(0x85, 7, 0.25, 1.0)
+			_repair_t = 0.0
+		_repair_gap = 0.0
+		_repair_t += dt
+		if _repair_t > 1.8:
+			Sfx.keep(0x75, 6, 0.25, 1.0)
+		_repair_clean = 0.0
+	elif pod.repair_held:
+		if _repair_clean <= 0.0:
+			Sfx.play(0x46, 7, 0.25, 1.0)
+		_repair_clean += dt
+		_repair_gap += dt
+	else:
+		_repair_gap += dt
+		_repair_clean = 0.0
+
+
+## A client does not run pod control/repair physics. Derive its playback edges from
+## authoritative host states, while the host keeps the ordinary Pod voice events.
+func _replica_voices() -> void:
+	if pod.ai or pod.pilot < 0 or pod.is_physics_processing():
+		return
+	var burning := false
+	for status in pod.status:
+		burning = burning or status & 8 != 0
+	var at: Variant = pod.global_position if _spatial else null
+	if pod.repairing != _replica_repairing:
+		Sfx.voice(1, GameState.base_pilot(pod.pilot), 10 if pod.repairing else 11, at)
+	if burning and not _replica_burning:
+		Sfx.voice(1, GameState.base_pilot(pod.pilot), 12, at)
+	_replica_repairing = pod.repairing
+	_replica_burning = burning
+
+
+## Metal scrape 0x3c (0x46ef03..0x46f0b8): overlapping one-shots gated by the source's global
+## 0.50..0.75 s cooldown ([0x50cb14]). While touching a wall, fresh 0x3c bursts overlap smoothly;
+## once wall contact ends, no new burst starts and the live clip finishes playing naturally.
+func _scrapes(dt: float) -> void:
+	var pending := pod.scrape_audio_pending
+	pod.scrape_audio_pending = false
+	var frame := Engine.get_process_frames()
+	if not is_processing() or frame != _scrape_step_frame:
+		_scrape_cd = maxf(_scrape_cd - dt, 0.0)
+		_scrape_step_frame = frame
+	# Prune freed voices on scene reload and keep live voices tracking their pod's 3D position.
+	var alive_v: Array[AudioStreamPlayer3D] = []
+	var alive_o: Array = []
+	for k in _scrape_voices.size():
+		var v := _scrape_voices[k]
+		if not is_instance_valid(v):
+			continue
+		var owner: Variant = _scrape_owners[k] if k < _scrape_owners.size() else null
+		alive_v.append(v)
+		alive_o.append(owner)
+		if v.playing and owner == pod and is_instance_valid(pod):
+			v.global_position = pod.global_position
+			var live_gain := _scrape_gain(pod.global_position)
+			if live_gain > 0.0:
+				v.volume_db = linear_to_db(live_gain)
+	_scrape_voices = alive_v
+	_scrape_owners = alive_o
+	if not pending or pod.dead or pod.out or _scrape_cd > 0.0:
+		return
+	var stream := Sfx.stream_of(0x3c)
+	var gain := _scrape_gain(pod.global_position)
+	var spatial: bool = Controls.audio.spatial
+	if stream == null or gain <= 0.0:
+		return
+	var slot := -1
+	for k in _scrape_voices.size():
+		if not _scrape_voices[k].playing:
+			slot = k
+			break
+	if slot < 0:
+		if _scrape_voices.size() < SCRAPE_VOICES:
+			var nv := AudioStreamPlayer3D.new()
+			nv.bus = &"Sfx3D"
+			get_tree().current_scene.add_child(nv)
+			_scrape_voices.append(nv)
+			_scrape_owners.append(null)
+			slot = _scrape_voices.size() - 1
+		else:
+			slot = 0
+			var best_pos := -1.0
+			for k in _scrape_voices.size():
+				var pos := _scrape_voices[k].get_playback_position()
+				if pos > best_pos:
+					best_pos = pos
+					slot = k
+	var voice := _scrape_voices[slot]
+	_scrape_owners[slot] = pod
+	_scrape_voice = voice
+	voice.stream = stream
+	voice.volume_db = linear_to_db(gain)
+	voice.pitch_scale = Sfx.pitch_of(randf_range(0.30, 0.50))
+	voice.unit_size = 10.0 * Pod.UNIT
+	voice.max_distance = 500.0 * Pod.UNIT
+	voice.attenuation_model = AudioStreamPlayer3D.ATTENUATION_DISABLED
+	voice.panning_strength = 1.0 if spatial else 45.0 / 64.0
+	voice.doppler_tracking = AudioStreamPlayer3D.DOPPLER_TRACKING_DISABLED
+	voice.global_position = pod.global_position
+	voice.play()
+	_scrape_cd = randf_range(0.50, 0.75)
+
+
+func _scrape_gain(at: Vector3) -> float:
+	var gain := Sfx.gain_of(0x3c, 0.6)
+	var camera := get_viewport().get_camera_3d()
+	if camera:
+		var distance := at.distance_to(camera.global_position) / Pod.UNIT
+		if distance >= 500.0:
+			return 0.0
+		var t := clampf((distance - 10.0) / 490.0, 0.0, 1.0)
+		gain *= 1.0 - t
+	return gain
+
+
+func _crash_layers(at: Vector3) -> void:
+	# Explode 0x47433f and HandleDeathExplosion0x474b13 both play two firey crash layers.
+	for _layer in 2:
+		Sfx.play_spatial_range(0x34 + randi_range(0, 2), 7, at, randf_range(0.1, 0.3), 1.0, 10.0, 500.0)
+
+
+func _blowout() -> void:
+	_crash_layers(pod.global_position)
+	if pod.pilot >= 0:
+		Sfx.voice(1, GameState.base_pilot(pod.pilot), 9, pod.global_position if _spatial else null)
+
+
+func _crash() -> void:
+	_crash_layers(pod.crash_position)
+	if pod.pilot >= 0:
+		Sfx.voice(1, GameState.base_pilot(pod.pilot), 14, pod.crash_position if _spatial else null)
+
+
+# swrSound_UpdateEngineAudio 0x427b20: thunder on planet 4, then the zones by lap progress.
+func _ambience(dt: float) -> void:
+	if planet == 4 and track < 3:
+		_thunder_t -= dt
+		if _thunder_t <= 0.0:
+			_thunder_t = randf() * 20.0 + 10.0
+			Sfx.play(0x24, 6, 0.25, 1.0)
+	for z: Array in _zones:
+		var s: float = z[0]
+		var e: float = z[1]
+		var lp := pod.lap_comp
+		if e < s:
+			e += 1.0
+			if lp < s:
+				lp += 1.0
+		var f := (lp - s) / (e - s)
+		if f <= 0.0 or f >= 1.0:
+			continue
+		var id := int(z[2])
+		if int(z[3]) & 1:
+			_shot_t -= dt
+			if _shot_t <= 0.0:
+				_shot_t = randf() * 10.0 + 5.0
+				Sfx.play(id, 6, 0.25, 1.0)
+		else:
+			var gain := f * 4.0 if f < 0.25 else ((1.0 - f) * 4.0 if f > 0.75 else 1.0)
+			if id == 5:
+				gain *= 0.8
+			Sfx.keep(id, 6, 0.25, gain)
+		break
+
+
+func _loop(pl: AudioStreamPlayer, id: int, p: float, vol: float) -> void:
+	var gain := Sfx.gain_of(id, vol)
+	if gain <= 0.0:
+		_stop(pl)
+		return
+	pl.volume_db = linear_to_db(gain)
+	pl.pitch_scale = Sfx.pitch_of(p)
+	if not pl.playing or pl.get_meta(&"id", -1) != id:   # a new id is a new voice
+		pl.stream = Sfx.stream_of(id, true)
+		pl.set_meta(&"id", id)
+		pl.play()
+
+
+func _stop(pl: AudioStreamPlayer) -> void:
+	if pl.playing:
+		pl.stop()
+	pl.set_meta(&"id", -1)

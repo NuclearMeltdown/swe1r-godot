@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://tests/r11_cutscene_grid_podium_parity_smoke.gd" id="1"]
+
+[node name="R11CutsceneGridPodiumParitySmoke" type="Node3D"]
+script = ExtResource("1")

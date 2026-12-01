@@ -100,6 +100,7 @@ TOOLS_ALLOW = [
     "display_pod.py",
     "model_data.py",
     "sprite_slots.py",
+    "steam_shortcut.py",
     "text_ids.py",
     "ui_native.py",
     "tests/test_import_texts.py",
@@ -237,7 +238,7 @@ def build_linux_tarball(output: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["win64", "linux", "all"], default="all")
-    parser.add_argument("--version", default="v0.1.0-preview")
+    parser.add_argument("--version", default="v0.1.1")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
 

@@ -36,6 +36,7 @@ var _status_state := {
 	"hd_pods": "none",
 	"hd_fonts": false,
 	"movies": 0,
+	"steam_shortcut": {"steam_found": false, "accounts": [], "installed": false, "steam_running": false, "icon": ""},
 }
 var _source_info := {"supported": false, "assets_ready": false, "edition": "", "missing": [], "path": ""}
 
@@ -63,6 +64,11 @@ var _hd_pods_chk: CheckBox
 var _hd_pods_opt: OptionButton
 var _hd_fonts_chk: CheckBox
 var _hd_note: Label
+
+var _steam_card_title: Label
+var _steam_shortcut_chk: CheckBox
+var _steam_shortcut_btn: Button
+var _steam_note: Label
 
 var _bar: ProgressBar
 var _status: Label
@@ -99,6 +105,13 @@ const STRINGS := {
 		"hd_lite": "Lite (Lower poly)",
 		"hd_fonts": "HD UI Fonts  (SW_RACER_RE crisp bitmap atlases)",
 		"hd_note": "Optional downloads from GitHub. Off by default for stock 1999 visuals. You can add or remove HD packs anytime.",
+		"steam_title": "3. STEAM DECK / GAMING MODE SHORTCUT",
+		"steam_chk": "Add SWE1R-Godot to Steam automatically after patching (Gaming Mode)",
+		"steam_btn_add": "ADD TO STEAM",
+		"steam_btn_upd": "UPDATE SHORTCUT",
+		"steam_note_idle": "Adds a native Linux Non-Steam shortcut (no Proton) via shortcuts.vdf. Closes Steam safely while saving — switch to Gaming Mode afterwards.",
+		"steam_note_ok": "✓ Registered in Steam — launch SWE1R-Godot directly from Gaming Mode (click Update to refresh path & icon).",
+		"steam_starting": "Adding SWE1R-Godot to Steam (closing Steam safely if running) ...",
 		"btn_patch": "PATCH & INSTALL",
 		"btn_repatch": "RE-PATCH ASSETS",
 		"btn_hd": "APPLY HD PACKS",
@@ -137,6 +150,13 @@ const STRINGS := {
 		"hd_lite": "Lite (Weniger Polygone)",
 		"hd_fonts": "HD-UI-Schriften  (SW_RACER_RE scharfe Bitmap-Atlanten)",
 		"hd_note": "Optionale Downloads von GitHub. Standardmäßig deaktiviert für originalgetreuen Look; jederzeit an-/abwählbar.",
+		"steam_title": "3. STEAM DECK / GAMING-MODE-VERKNÜPFUNG",
+		"steam_chk": "SWE1R-Godot nach dem Patchen automatisch zu Steam hinzufügen (Gaming Mode)",
+		"steam_btn_add": "ZU STEAM HINZUFÜGEN",
+		"steam_btn_upd": "SHORTCUT AKTUALISIEREN",
+		"steam_note_idle": "Legt einen nativen Linux-Steam-Eintrag (ohne Proton) in shortcuts.vdf an. Beendet Steam beim Speichern sicher — danach in den Gaming Mode wechseln.",
+		"steam_note_ok": "✓ In Steam eingetragen — starte SWE1R-Godot direkt aus dem Gaming Mode (Aktualisieren frischt Pfad & Icon auf).",
+		"steam_starting": "Füge SWE1R-Godot zu Steam hinzu (beendet laufendes Steam sicher) ...",
 		"btn_patch": "PATCHEN & EINRICHTEN",
 		"btn_repatch": "ASSETS NEU PATCHEN",
 		"btn_hd": "HD-PAKETE ANWENDEN",
@@ -320,17 +340,22 @@ static func _checkbox_tex(is_checked: bool, disabled: bool) -> ImageTexture:
 	return ImageTexture.create_from_image(img)
 
 
+func _show_steam_card() -> bool:
+	return _deck or OS.get_name() == "Linux"
+
+
 func _build_ui() -> void:
+	var compact := _show_steam_card()
 	var margin := MarginContainer.new()
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	margin.add_theme_constant_override("margin_left", 52)
 	margin.add_theme_constant_override("margin_right", 52)
-	margin.add_theme_constant_override("margin_top", 36)
-	margin.add_theme_constant_override("margin_bottom", 38)
+	margin.add_theme_constant_override("margin_top", 28 if compact else 36)
+	margin.add_theme_constant_override("margin_bottom", 30 if compact else 38)
 	add_child(margin)
 
 	var col := VBoxContainer.new()
-	col.add_theme_constant_override("separation", 14)
+	col.add_theme_constant_override("separation", 10 if compact else 14)
 	margin.add_child(col)
 
 	# Header
@@ -367,7 +392,6 @@ func _build_ui() -> void:
 	_lang_btn = _button(hdr_right, "EN / DE", func():
 		_lang = "de" if _lang == "en" else "en"
 		_apply_language()
-		_update_source_label()
 		_sync_controls())
 	_lang_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
 	_lang_btn.add_theme_font_size_override("font_size", 15)
@@ -375,7 +399,7 @@ func _build_ui() -> void:
 	col.add_child(HSeparator.new())
 
 	# Card 1: Source Installation
-	var src_card := _card(col)
+	var src_card := _card(col, compact)
 	_src_card_title = _label(src_card, "", 15, GOLD)
 	_chips_row = HBoxContainer.new()
 	_chips_row.add_theme_constant_override("separation", 8)
@@ -438,7 +462,7 @@ func _build_ui() -> void:
 	_inputs.append_array([_target, _target_browse])
 
 	# Card 2: Optional Community HD Packs (OFF by default)
-	var hd_card := _card(col)
+	var hd_card := _card(col, compact)
 	_hd_card_title = _label(hd_card, "", 15, GOLD)
 
 	var hd_row1 := HBoxContainer.new()
@@ -467,6 +491,25 @@ func _build_ui() -> void:
 
 	_hd_note = _label(hd_card, "", 14, MUTED)
 	_hd_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+
+	if compact:
+		# Card 3: Steam Deck / Gaming Mode Non-Steam Shortcut (Linux & Steam Deck)
+		var steam_card := _card(col, true)
+		_steam_card_title = _label(steam_card, "", 15, GOLD)
+		var steam_row := HBoxContainer.new()
+		steam_row.add_theme_constant_override("separation", 10)
+		steam_card.add_child(steam_row)
+		_steam_shortcut_chk = CheckBox.new()
+		_steam_shortcut_chk.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_steam_shortcut_chk.add_theme_font_size_override("font_size", 15)
+		_steam_shortcut_chk.button_pressed = _deck
+		steam_row.add_child(_steam_shortcut_chk)
+		_steam_shortcut_btn = _button(steam_row, "", _on_add_steam_pressed)
+		_steam_shortcut_btn.size_flags_horizontal = Control.SIZE_SHRINK_END
+		_steam_shortcut_btn.add_theme_font_size_override("font_size", 14)
+		_inputs.append_array([_steam_shortcut_chk, _steam_shortcut_btn])
+		_steam_note = _label(steam_card, "", 14, MUTED)
+		_steam_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
 	var spacer := Control.new()
 	spacer.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -511,7 +554,7 @@ func _build_ui() -> void:
 	_play.add_theme_color_override("font_color", GREEN)
 
 
-func _card(parent: Node) -> VBoxContainer:
+func _card(parent: Node, compact := false) -> VBoxContainer:
 	var panel := PanelContainer.new()
 	var st := StyleBoxFlat.new()
 	st.bg_color = CARD_BG
@@ -520,12 +563,12 @@ func _card(parent: Node) -> VBoxContainer:
 	st.set_corner_radius_all(6)
 	st.content_margin_left = 20
 	st.content_margin_right = 20
-	st.content_margin_top = 14
-	st.content_margin_bottom = 14
+	st.content_margin_top = 10 if compact else 14
+	st.content_margin_bottom = 10 if compact else 14
 	panel.add_theme_stylebox_override("panel", st)
 	parent.add_child(panel)
 	var inner := VBoxContainer.new()
-	inner.add_theme_constant_override("separation", 9)
+	inner.add_theme_constant_override("separation", 7 if compact else 9)
 	panel.add_child(inner)
 	return inner
 
@@ -562,9 +605,13 @@ func _apply_language() -> void:
 	_hd_pods_opt.set_item_text(1, _t("hd_lite"))
 	_hd_fonts_chk.text = _t("hd_fonts")
 	_hd_note.text = _t("hd_note")
+	if _steam_card_title:
+		_steam_card_title.text = _t("steam_title")
+		_steam_shortcut_chk.text = _t("steam_chk")
 	_play.text = _t("btn_play")
 	_quit.text = _t("btn_quit")
 	_lang_btn.text = "DE | EN" if _lang == "de" else "EN | DE"
+	_update_source_label()
 	_update_status_summary()
 
 
@@ -703,6 +750,12 @@ func _update_status_summary() -> void:
 	var b_style := _badge_box.get_theme_stylebox("panel") as StyleBoxFlat
 	if b_style:
 		b_style.border_color = GREEN if ready else CYAN
+	if _steam_shortcut_btn:
+		var sc: Dictionary = _status_state.get("steam_shortcut", {})
+		var sc_ok := bool(sc.get("installed", false))
+		_steam_shortcut_btn.text = _t("steam_btn_upd") if sc_ok else _t("steam_btn_add")
+		_steam_note.text = _t("steam_note_ok") if sc_ok else _t("steam_note_idle")
+		_steam_note.add_theme_color_override("font_color", GREEN if sc_ok else MUTED)
 	if _pid < 0 and _last_progress.is_empty():
 		if ready:
 			var ed := str(_status_state.get("edition", "PC")).to_upper()
@@ -723,6 +776,8 @@ func _sync_controls() -> void:
 		return
 	var ready := bool(_status_state.get("installed", false)) and bool(_status_state.get("godot_ready", false))
 	_play.disabled = not (ready or _done)
+	if _steam_shortcut_btn:
+		_steam_shortcut_btn.disabled = not (ready or _done)
 	if _is_hd_only_delta():
 		_install.text = _t("btn_hd")
 	elif ready:
@@ -745,18 +800,19 @@ func _start() -> void:
 		return
 
 	_progress_path = _root.path_join("installer-logs/progress-%d.jsonl" % Time.get_ticks_msec())
-	_last_progress = ""
 	var args := PackedStringArray(["-I", _root.path_join("tools/install_port.py")])
+	var mode := ""
+	var start_msg := ""
 	if hd_only:
-		_busy_mode = "hd"
+		mode = "hd"
 		args.append_array(["hd-update", "--target", _root, "--hd-pods", _selected_hd_pods(), "--progress", _progress_path])
 		if _hd_fonts_chk.button_pressed:
 			args.append("--hd-fonts")
 		if _selected_hd_pods() != "none" and not src.is_empty():
 			args.append_array(["--source", src])
-		_status.text = _t("status_starting_hd")
+		start_msg = _t("status_starting_hd")
 	else:
-		_busy_mode = "install"
+		mode = "install"
 		args.append_array(["install", "--source", src, "--godot", OS.get_executable_path(), "--hd-pods", _selected_hd_pods(), "--progress", _progress_path])
 		if _sep_target_chk.button_pressed:
 			args.append_array(["--target", _target.text.strip_edges()])
@@ -768,8 +824,17 @@ func _start() -> void:
 			args.append("--import-saves")
 		if _deck:
 			args.append("--steam-deck")
-		_status.text = _t("status_starting")
+		if _show_steam_card() and _steam_shortcut_chk and _steam_shortcut_chk.button_pressed:
+			args.append_array(["--add-steam-shortcut", "--close-steam"])
+		start_msg = _t("status_starting")
 
+	_spawn_tool(mode, args, start_msg, 2.0)
+
+
+func _spawn_tool(mode: String, args: PackedStringArray, start_msg: String, initial_pct := 15.0) -> void:
+	_last_progress = ""
+	_busy_mode = mode
+	_status.text = start_msg
 	_status.add_theme_color_override("font_color", CYAN)
 	_pid = OS.create_process(_python, args, false)
 	if _pid < 0:
@@ -777,7 +842,7 @@ func _start() -> void:
 		_status.add_theme_color_override("font_color", AMBER)
 		return
 	_done = false
-	_bar.value = 2
+	_bar.value = initial_pct
 	_play.disabled = true
 	_install.disabled = true
 	for item in _inputs:
@@ -836,20 +901,18 @@ func _run_import_saves(folder: String) -> void:
 	if _pid >= 0 or not FileAccess.file_exists(_python):
 		return
 	_progress_path = _root.path_join("installer-logs/progress-%d-saves.jsonl" % Time.get_ticks_msec())
-	_last_progress = ""
-	_busy_mode = "saves"
 	var args := PackedStringArray(["-I", _root.path_join("tools/install_port.py"),
 		"import-saves", "--source", folder, "--progress", _progress_path])
-	_pid = OS.create_process(_python, args, false)
-	if _pid < 0:
-		_status.text = _t("status_failed")
+	_spawn_tool("saves", args, _t("saves_default"), 15.0)
+
+
+func _on_add_steam_pressed() -> void:
+	if _pid >= 0 or not FileAccess.file_exists(_python):
 		return
-	_done = false
-	_bar.value = 15
-	_install.disabled = true
-	for item in _inputs:
-		if item is LineEdit: item.editable = false
-		if item is BaseButton: (item as BaseButton).disabled = true
+	_progress_path = _root.path_join("installer-logs/progress-%d-steam.jsonl" % Time.get_ticks_msec())
+	var args := PackedStringArray(["-I", _root.path_join("tools/install_port.py"),
+		"steam-shortcut", "--target", _active_target(), "--close-steam", "--progress", _progress_path])
+	_spawn_tool("steam", args, _t("steam_starting"), 20.0)
 
 
 func _launch() -> void:

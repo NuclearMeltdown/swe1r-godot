@@ -28,6 +28,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import exe_compat  # noqa: E402
 import import_saves  # noqa: E402
+import steam_shortcut  # noqa: E402
 
 CANONICAL_SHA1 = exe_compat.GOG_SHA1
 MOVIES = ["Goldie", "TextCrawl", "IntroScene", "PlanetA", "PlanetB", "PlanetC", "PlanetD",
@@ -209,10 +210,19 @@ def write_launchers(destination: Path, engine_name: str, deck: bool, final_desti
         play_sh = destination / "Play.sh"
         play_sh.write_text(sh_body, encoding="utf-8", newline="\n")
         play_sh.chmod(0o755)
-        path = str((final_destination or destination) / "Play.sh").replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
-        (destination / "SWE1R-Godot.desktop").write_text(
-            '[Desktop Entry]\nType=Application\nName=SWE1R-Godot\nComment=Native Godot 4 port\n'
-            + f'Exec="{path}"\nTerminal=false\nCategories=Game;\n', encoding="utf-8", newline="\n")
+        final_root = final_destination or destination
+        path = steam_shortcut._desktop_escape(final_root / "Play.sh")
+        lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=SWE1R-Godot",
+            "Comment=Native Godot 4 port",
+            f'Exec="{path}"',
+        ]
+        if (destination / "game" / "data" / "application.png").is_file():
+            lines.append(f"Icon={steam_shortcut._desktop_escape(final_root / 'game' / 'data' / 'application.png')}")
+        lines.extend(["Terminal=false", "Categories=Game;"])
+        (destination / "SWE1R-Godot.desktop").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         (destination / "SWE1R-Godot.desktop").chmod(0o755)
 
 
@@ -294,6 +304,11 @@ def install_status(target: Path) -> dict:
     movies = len(list(videos_dir.glob("*.ogv"))) if videos_dir.is_dir() else 0
     installed = setup_path.is_file() and (data_dir / "tracks/24/track.json").is_file()
     edition = str(setup_data.get("edition") or marker.get("edition") or ("pc" if installed else ""))
+    sc_status = (
+        steam_shortcut.shortcut_status(target)
+        if sys.platform == "linux"
+        else {"steam_found": False, "accounts": [], "installed": False, "steam_running": False, "icon": ""}
+    )
     return {
         "target": str(target),
         "installed": installed,
@@ -303,6 +318,7 @@ def install_status(target: Path) -> dict:
         "hd_pods": hd_pods,
         "hd_fonts": hd_fonts,
         "movies": movies,
+        "steam_shortcut": sc_status,
     }
 
 
@@ -417,12 +433,12 @@ def install(args, progress: Progress):
             play_sh = ROOT / "Play.sh"
             if play_sh.is_file():
                 play_sh.chmod(0o755)
-            path = str(play_sh).replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%")
-            (ROOT / "SWE1R-Godot.desktop").write_text(
-                '[Desktop Entry]\nType=Application\nName=SWE1R-Godot\nComment=Native Godot 4 port\n'
-                + f'Exec="{path}"\nTerminal=false\nCategories=Game;\n', encoding="utf-8", newline="\n")
-            (ROOT / "SWE1R-Godot.desktop").chmod(0o755)
-        progress.emit("done", "Patch complete! Click PLAY GAME to race.", 100, target=str(ROOT), log=str(log), saves=saves_res)
+            steam_shortcut.write_desktop_entry(ROOT, script_path=play_sh if play_sh.is_file() else None)
+        steam_res, steam_warn = _maybe_add_steam_shortcut(ROOT, args, progress)
+        done_msg = "Patch complete! Click PLAY GAME to race."
+        if steam_warn:
+            done_msg = f"Patch complete (Steam shortcut skipped: {steam_warn})"
+        progress.emit("done", done_msg, 100, target=str(ROOT), log=str(log), saves=saves_res, steam_shortcut=steam_res)
         return
 
     # Separate target directory installation
@@ -490,9 +506,29 @@ def install(args, progress: Progress):
             raise
     saves_res = {"imported_profiles": [], "imported_tgfd": False}
     if getattr(args, "import_saves", False):
-        progress.emit("saves", "Importing existing original save files ...", 96)
+        progress.emit("saves", "Importing existing original save files ...", 95)
         saves_res = import_saves.import_saves(resolved_source)
-    progress.emit("done", "Installation complete! Play.bat starts the game.", 100, target=str(destination), log=str(log), saves=saves_res)
+    steam_res, steam_warn = _maybe_add_steam_shortcut(destination, args, progress)
+    done_msg = "Installation complete! Click PLAY GAME to race."
+    if steam_warn:
+        done_msg = f"Installation complete (Steam shortcut skipped: {steam_warn})"
+    progress.emit("done", done_msg, 100, target=str(destination), log=str(log), saves=saves_res, steam_shortcut=steam_res)
+
+
+def _maybe_add_steam_shortcut(target: Path, args, progress: Progress) -> tuple[dict | None, str | None]:
+    if not getattr(args, "add_steam_shortcut", False):
+        return None, None
+    progress.emit("steam", "Adding SWE1R-Godot to Steam (Gaming Mode) ...", 97)
+    try:
+        res = steam_shortcut.add_shortcut(
+            target,
+            app_name=getattr(args, "shortcut_name", steam_shortcut.DEFAULT_APP_NAME),
+            close_steam=bool(getattr(args, "close_steam", True)),
+            progress_cb=lambda msg: progress.emit("steam", msg, 98),
+        )
+        return res, None
+    except (OSError, ValueError, RuntimeError, FileNotFoundError) as exc:
+        return {"error": str(exc)}, str(exc)
 
 
 def hd_update(args, progress: Progress):
@@ -546,9 +582,30 @@ def import_saves_action(args, progress: Progress):
     progress.emit("done", msg, 100, saves=res)
 
 
+def steam_shortcut_action(args, progress: Progress):
+    target = (args.target or ROOT).expanduser().resolve()
+    name = getattr(args, "shortcut_name", steam_shortcut.DEFAULT_APP_NAME)
+    close_steam = bool(getattr(args, "close_steam", False))
+    progress.emit("steam", "Updating Steam Gaming Mode shortcut ...", 25)
+    if getattr(args, "remove", False):
+        res = steam_shortcut.remove_shortcut(
+            target, app_name=name, close_steam=close_steam,
+            progress_cb=lambda msg: progress.emit("steam", msg, 60),
+        )
+        progress.emit("done", f"Removed {res['removed']} SWE1R-Godot shortcut(s) from Steam.", 100, steam_shortcut=res)
+        return
+    res = steam_shortcut.add_shortcut(
+        target, app_name=name, close_steam=close_steam,
+        progress_cb=lambda msg: progress.emit("steam", msg, 60),
+    )
+    verb = "Added" if res.get("added", 0) > 0 else "Updated"
+    msg = f"{verb} {name} in Steam! Switch to Gaming Mode (or restart Steam) to launch directly."
+    progress.emit("done", msg, 100, steam_shortcut=res)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["scan", "check", "install", "hd-update", "import-saves", "status"])
+    parser.add_argument("action", choices=["scan", "check", "install", "hd-update", "import-saves", "steam-shortcut", "status"])
     parser.add_argument("--source", type=Path)
     parser.add_argument("--target", type=Path)
     parser.add_argument("--in-place", action="store_true")
@@ -559,6 +616,10 @@ def main() -> int:
     parser.add_argument("--hd-fonts", action="store_true")
     parser.add_argument("--import-saves", action="store_true")
     parser.add_argument("--steam-deck", action="store_true")
+    parser.add_argument("--add-steam-shortcut", action="store_true")
+    parser.add_argument("--close-steam", action="store_true")
+    parser.add_argument("--remove", action="store_true")
+    parser.add_argument("--shortcut-name", default=steam_shortcut.DEFAULT_APP_NAME)
     parser.add_argument("--progress", type=Path)
     args = parser.parse_args()
 
@@ -583,6 +644,9 @@ def main() -> int:
             if not args.source:
                 parser.error("--source is required")
             import_saves_action(args, progress)
+            return 0
+        if args.action == "steam-shortcut":
+            steam_shortcut_action(args, progress)
             return 0
         if not args.source:
             parser.error("--source is required")

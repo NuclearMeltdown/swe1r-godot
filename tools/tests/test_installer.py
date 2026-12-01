@@ -13,6 +13,7 @@ sys.path.insert(0, str(TOOLS))
 import exe_compat  # noqa: E402
 import import_saves  # noqa: E402
 import install_port as installer  # noqa: E402
+import steam_shortcut  # noqa: E402
 
 
 class InstallerTests(unittest.TestCase):
@@ -74,7 +75,8 @@ class InstallerTests(unittest.TestCase):
 
     def test_linux_launcher_quotes_spaces_and_uses_final_path(self):
         stage = self.root / "stage"
-        stage.mkdir()
+        (stage / "game" / "data").mkdir(parents=True)
+        (stage / "game" / "data" / "application.png").write_bytes(b"png")
         final = self.root / 'Port 100% $game'
         with mock.patch.object(installer.os, "name", "posix"):
             installer.write_launchers(stage, "godot", True, final)
@@ -83,6 +85,8 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('"$ROOT/engine/godot" --path "$ROOT/game" -- --steam-deck "$@"', shell)
         self.assertNotIn(str(stage), desktop)
         self.assertIn('100%% \\$game', desktop)
+        self.assertIn('Icon=', desktop)
+        self.assertIn('application.png', desktop)
 
     def test_steam_library_and_wrapped_exe_detection(self):
         steam = self.root / ".local/share/Steam/steamapps"
@@ -153,6 +157,150 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(res2["imported_profiles"], [])
         self.assertFalse(res2["imported_tgfd"])
         self.assertTrue(res2["skipped_tgfd"])
+
+    def _make_deck_port(self) -> Path:
+        port = self.root / "SWE1R-Godot Deck"
+        (port / "game" / "data").mkdir(parents=True)
+        (port / "Play.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8", newline="\n")
+        (port / "game" / "data" / "application.png").write_bytes(b"fake-png")
+        return port
+
+    def test_steam_shortcut_create_preserve_update_remove(self):
+        port = self._make_deck_port()
+        fake_home = self.root / "home"
+        acc_cfg = fake_home / ".local" / "share" / "Steam" / "userdata" / "12345678" / "config"
+        acc_cfg.mkdir(parents=True)
+        vdf_path = acc_cfg / "shortcuts.vdf"
+
+        existing_retro = [
+            (steam_shortcut.TAG_UINT32, "appid", 0x99887766),
+            (steam_shortcut.TAG_STRING, "AppName", "RetroArch"),
+            (steam_shortcut.TAG_STRING, "Exe", '"/app/retroarch"'),
+            (steam_shortcut.TAG_FLOAT32, "ExtraFloat", b"\x00\x00\x80\x3f"),
+            (steam_shortcut.TAG_WSTRING, "WideNote", "ok".encode("utf-16-le") + b"\x00\x00"),
+            (steam_shortcut.TAG_UINT64, "ExtraU64", b"\x01\x02\x03\x04\x05\x06\x07\x08"),
+            (steam_shortcut.TAG_UINT32, "LastPlayTime", 1700000000),
+            (steam_shortcut.TAG_MAP, "tags", [(steam_shortcut.TAG_STRING, "0", "Emulation")]),
+        ]
+        orig_bytes = steam_shortcut.dumps_vdf([
+            (steam_shortcut.TAG_MAP, "shortcuts", [(steam_shortcut.TAG_MAP, "0", existing_retro)]),
+        ])
+        vdf_path.write_bytes(orig_bytes)
+
+        with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
+            res = steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home)
+        self.assertEqual(res["accounts"], ["12345678"])
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(res["updated"], 0)
+        self.assertEqual((acc_cfg / "shortcuts.vdf.swe1r-backup").read_bytes(), orig_bytes)
+
+        raw = vdf_path.read_bytes()
+        self.assertTrue(raw.startswith(b"\x00shortcuts\x00"))
+        self.assertTrue(raw.endswith(b"\x08\x08"))
+        parsed = steam_shortcut.loads_vdf(raw)
+        entries = parsed[0][2]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0][1], "0")
+        self.assertEqual(entries[0][2], existing_retro)
+
+        swe_entry = entries[1][2]
+        self.assertEqual(entries[1][1], "1")
+        swe_map = steam_shortcut._entry_dict(swe_entry)
+        expected_exe = f'"{(port / "Play.sh").resolve()}"'
+        self.assertEqual(swe_map["appname"][1], "SWE1R-Godot")
+        self.assertEqual(swe_map["exe"][1], expected_exe)
+        self.assertEqual(swe_map["startdir"][1], f'"{port.resolve()}"')
+        self.assertEqual(swe_map["icon"][1], str((port / "game" / "data" / "application.png").resolve()))
+        self.assertEqual(swe_map["appid"][1] & 0x80000000, 0x80000000)
+
+        # Simulate user tags/playtime added in Steam, then verify idempotent update preserves them
+        for i, (t, k, v) in enumerate(swe_entry):
+            if k == "LastPlayTime":
+                swe_entry[i] = (t, k, 1733000000)
+            elif k == "tags":
+                swe_entry[i] = (t, k, [(steam_shortcut.TAG_STRING, "0", "Favorites")])
+        entries[1] = (steam_shortcut.TAG_MAP, "1", swe_entry)
+        vdf_path.write_bytes(steam_shortcut.dumps_vdf(parsed))
+
+        with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
+            st = steam_shortcut.shortcut_status(port, home=fake_home)
+            self.assertTrue(st["installed"])
+            res_upd = steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home)
+        self.assertEqual(res_upd["added"], 0)
+        self.assertEqual(res_upd["updated"], 1)
+        parsed2 = steam_shortcut.loads_vdf(vdf_path.read_bytes())[0][2]
+        self.assertEqual(len(parsed2), 2)
+        upd_map = steam_shortcut._entry_dict(parsed2[1][2])
+        self.assertEqual(upd_map["lastplaytime"][1], 1733000000)
+        self.assertEqual(upd_map["tags"][1], [(steam_shortcut.TAG_STRING, "0", "Favorites")])
+
+        # Clean removal keeps RetroArch at "0"
+        with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
+            rem = steam_shortcut.remove_shortcut(port, close_steam=False, home=fake_home)
+            st_after = steam_shortcut.shortcut_status(port, home=fake_home)
+        self.assertEqual(rem["removed"], 1)
+        self.assertFalse(st_after["installed"])
+        rem_entries = steam_shortcut.loads_vdf(vdf_path.read_bytes())[0][2]
+        self.assertEqual(len(rem_entries), 1)
+        self.assertEqual(rem_entries[0][2], existing_retro)
+
+    def test_steam_shortcut_deduplicates_symlinks_and_skips_uid_zero(self):
+        fake_home = self.root / "home_uid"
+        real_ud = fake_home / ".local" / "share" / "Steam" / "userdata"
+        (real_ud / "0" / "config").mkdir(parents=True)
+        (real_ud / "987654" / "config").mkdir(parents=True)
+        steam_alt = fake_home / ".steam" / "steam"
+        steam_alt.mkdir(parents=True)
+        alt_ud = steam_alt / "userdata"
+        try:
+            alt_ud.symlink_to(real_ud, target_is_directory=True)
+        except OSError:
+            alt_ud.mkdir()
+            (alt_ud / "0").mkdir()
+        accounts = steam_shortcut.find_steam_userdata_dirs(fake_home)
+        self.assertEqual([a.name for a in accounts], ["987654"])
+
+    def test_steam_shortcut_graceful_shutdown_and_timeout_guard(self):
+        port = self._make_deck_port()
+        fake_home = self.root / "home_shut"
+        (fake_home / ".local" / "share" / "Steam" / "userdata" / "55555" / "config").mkdir(parents=True)
+        vdf_path = fake_home / ".local" / "share" / "Steam" / "userdata" / "55555" / "config" / "shortcuts.vdf"
+
+        # Shutdown succeeds before timeout -> writes shortcuts.vdf cleanly
+        with mock.patch.object(steam_shortcut, "is_steam_running", side_effect=[True, True, False]), \
+             mock.patch.object(steam_shortcut.shutil, "which", side_effect=lambda n: "/usr/bin/steam" if n == "steam" else None), \
+             mock.patch.object(steam_shortcut.subprocess, "run") as mock_run, \
+             mock.patch.object(steam_shortcut.time, "sleep"):
+            res = steam_shortcut.add_shortcut(port, close_steam=True, home=fake_home)
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args[0][0], ["/usr/bin/steam", "-shutdown"])
+        self.assertTrue(res["steam_closed"])
+        self.assertTrue(vdf_path.is_file())
+
+        # Timeout while Steam refuses to exit -> aborts cleanly without mutating shortcuts.vdf
+        vdf_path.unlink()
+        ticks = iter([0.0, 0.0, 5.0, 15.0])
+        with mock.patch.object(steam_shortcut, "is_steam_running", return_value=True), \
+             mock.patch.object(steam_shortcut.shutil, "which", return_value=None), \
+             mock.patch.object(steam_shortcut.time, "monotonic", side_effect=lambda: next(ticks)), \
+             mock.patch.object(steam_shortcut.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Steam is still running"):
+                steam_shortcut.add_shortcut(port, close_steam=True, home=fake_home)
+        self.assertFalse(vdf_path.exists())
+
+    def test_steam_shortcut_refuses_corrupt_vdf(self):
+        port = self._make_deck_port()
+        fake_home = self.root / "home_bad"
+        acc_cfg = fake_home / ".local" / "share" / "Steam" / "userdata" / "77777" / "config"
+        acc_cfg.mkdir(parents=True)
+        vdf_path = acc_cfg / "shortcuts.vdf"
+        corrupt = b"not-a-valid-binary-vdf-file"
+        vdf_path.write_bytes(corrupt)
+
+        with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
+            with self.assertRaisesRegex(ValueError, "could not be parsed safely"):
+                steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home)
+        self.assertEqual(vdf_path.read_bytes(), corrupt)
 
 
 if __name__ == "__main__":

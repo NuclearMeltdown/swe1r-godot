@@ -2,15 +2,16 @@
 
 ## Quick Setup (Desktop Mode)
 
-1. Extract `swe1r-godot-v0.1.0-preview-linux-x86_64.tar.gz` (or clone the repo).
+1. Extract `swe1r-godot-v0.1.1-linux-x86_64.tar.gz` (or clone the repo).
 2. Run **`./Launcher.sh`** (or **`./SteamDeck-Einrichten.sh`**) in Desktop Mode — no `sudo`, `pacman`, Proton, or disabling SteamOS read-only mode required.
    On first launch it downloads portable `uv` + Python 3.12 + `pefile` into `.runtime/` and native Linux `Godot 4.7.2` into `engine/` (SHA256-verified).
 3. In the GUI Launcher window:
    - Your Steam / Proton installation is scanned automatically (or click **Browse...** to select your Steam, GOG, or PC game folder). Original files are strictly read-only.
    - If existing PC saves (`*.sav` / `tgfd.dat`) are found, leave **Import existing saves** checked to copy them non-destructively into Godot's save directory.
    - Optionally check **HD Pod Models** (`SWE1R-model-overhaul`) or **HD UI Fonts** (`SW_RACER_RE`) — both default to **Off**.
-   - Click **PATCH & INSTALL** (or **Play Game** once finished).
-4. **Add to Steam:** Add **`Play.sh`** (or **`SWE1R-Godot.desktop`**) as a Non-Steam Game, leave **Force the use of a specific Steam Play compatibility tool UNCHECKED** (runs natively on Linux Vulkan/GL), and pick the **Gamepad** Steam Input template.
+   - Leave **Add SWE1R-Godot to Steam automatically after patching (Gaming Mode)** checked (or click **ADD TO STEAM** / **UPDATE SHORTCUT** anytime afterwards).
+   - Click **PATCH & INSTALL** (or **PLAY GAME** once finished).
+4. **Gaming Mode Shortcut (Automatic):** Similar to EmuDeck, the Launcher safely closes Desktop Steam (`steam -shutdown`), backs up your existing `shortcuts.vdf`, and inserts/updates a native Linux Non-Steam entry (no Proton, using `Play.sh` and the extracted `application.png` icon). Switch back to **Gaming Mode** and launch **SWE1R-Godot** directly with the **Gamepad** Steam Input template (manual fallback: add `Play.sh` or `SWE1R-Godot.desktop` with Steam Play **unchecked**).
 
 ## Supported Original Versions
 

@@ -17,7 +17,7 @@ Unofficial open-source **Godot 4** engine reimplementation of *Star Wars Episode
 ### Key Features
 
 - **1:1 Gameplay Parity:** Authentic podracer physics, heat/boost/repair mechanics, all 25 tracks across 4 circuits, 23 racers and podracers, pit droids, parts upgrades, classic PC menus, and native save-file format compatibility.
-- **Cross-Platform GUI Launcher & Auto-Patcher:** Native **Windows (`x64`)** and **Linux / Steam Deck (`x86_64`)** support. Automatically scans for **Steam** and **GOG** installations (supporting SteamStub-wrapped Steam copies without touching or bypassing DRM) or lets you browse manually.
+- **Cross-Platform GUI Launcher & Auto-Patcher:** Native **Windows (`x64`)** and **Linux / Steam Deck (`x86_64`)** support. Automatically scans for **Steam** and **GOG** installations (supporting SteamStub-wrapped Steam copies without touching or bypassing DRM) or lets you browse manually. On **Steam Deck / Linux**, a built-in one-click **Add to Steam (Gaming Mode)** option registers `SWE1R-Godot` directly in Steam's `shortcuts.vdf` (native Linux, no Proton) after safely closing Steam so you can launch straight from Gaming Mode.
 - **Non-Destructive Save-File Import:** Automatically detects original PC pilot saves (`*.sav`) and track records (`tgfd.dat`) from your Steam or GOG install — or any folder via **Import Saves...** — and copies them safely into Godot's save directory without overwriting existing port saves.
 - **Optional Community HD Packs (OFF by default):** Stock 1999 visuals are the default. If desired, opt-in checkboxes in the Launcher download and install Digger's **HD Pod Models** (`Full` or `Lite`) and `SW_RACER_RE` **HD UI Fonts** in one click.
 - **Modern Rendering & Volumetric VFX:** Dynamic directional/pod lighting, glowing engine thrusters, volumetric exhaust contrails and crackling energy binders, widescreen aspect support, and a built-in **Steam Deck OLED performance preset** (`--steam-deck`).
@@ -79,7 +79,7 @@ Both comparison shots show the default **1999 Stock** visuals converted solely f
 
 ### Option A — Windows (`x64`)
 
-1. Download **`swe1r-godot-v0.1.0-preview-win64.zip`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.0-preview) and extract it to a writable folder.
+1. Download **`swe1r-godot-v0.1.1-win64.zip`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.1) and extract it to a writable folder.
 2. Run **`Launcher.bat`**. (Requires Python 3 on `PATH`, used inside an isolated local `.venv` with `pefile`.)
 3. Confirm your auto-detected **Steam** or **GOG** folder (or click **Browse...**), optionally toggle **Import existing saves** or the off-by-default **HD Packs**, and click **Patch & Install**.
 4. Click **Play Game** in the Launcher (or run **`Play.bat`** directly on future launches).
@@ -89,11 +89,11 @@ Both comparison shots show the default **1999 Stock** visuals converted solely f
 
 Runs **natively on Linux** (Vulkan / OpenGL) — no `sudo`, `pacman`, Proton, or disabling SteamOS read-only mode required:
 
-1. Download **`swe1r-godot-v0.1.0-preview-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.0-preview) and extract it.
+1. Download **`swe1r-godot-v0.1.1-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.1) and extract it.
 2. In Desktop Mode (or terminal), run **`./Launcher.sh`**. On first launch it automatically downloads portable `uv`/Python and native Linux Godot 4.7.2 into local subfolders.
-3. Point the Launcher at your **Steam/Proton** or **GOG** install of *Star Wars Episode I: Racer*, configure optional save import or HD packs, and click **Patch & Install**.
-4. Add **`Play.sh`** (or the generated `SWE1R-Godot.desktop`) to Steam as a Non-Steam Game with **Force the use of a specific Steam Play compatibility tool UNCHECKED**.
-   - See [docs/steam-deck.md](docs/steam-deck.md) for the Steam Deck OLED performance preset details.
+3. Point the Launcher at your **Steam/Proton** or **GOG** install of *Star Wars Episode I: Racer*, configure optional save import or HD packs, and leave **Add SWE1R-Godot to Steam automatically after patching** checked (or click **Add to Steam** afterwards).
+4. Click **Patch & Install** — the Launcher backs up `shortcuts.vdf`, safely shuts down Desktop Steam (`steam -shutdown`) so edits are preserved, and adds a native Linux Non-Steam entry (no Proton) with extracted game icon. Switch back to **Gaming Mode** and launch directly.
+   - See [docs/steam-deck.md](docs/steam-deck.md) for the Steam Deck OLED performance preset details and manual fallback (`Play.sh` / `SWE1R-Godot.desktop`).
 
 ### Option C — Running from Source
 

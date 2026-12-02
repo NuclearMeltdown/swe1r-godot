@@ -45,5 +45,70 @@ func _ready() -> void:
 	pod.free()
 
 	if not failed:
-		print("PASS in-race cockpit camera rides the animated cockpit eye")
+		# Verify eye sits on pilot head (not pushed onto front nose), cockpit clipping hides protruding
+		# canopies in COCKPIT mode, and Helmet-Cam stabilizes steep bank/cockpit pitch spikes.
+		for pid in [0, 1, 12, 13, 16, 22]:
+			var tp := Pod.new()
+			tp.pilot = pid
+			tp.stats = PodStats.by_id(pid)
+			add_child(tp)
+			tp.set_physics_process(false)
+			await get_tree().process_frame
+			var tc := ChaseCamera.new()
+			tc.target = tp
+			add_child(tc)
+			tc.mode = ChaseCamera.Mode.COCKPIT
+			tc._update(1.0 / 60.0)
+			if pid in [1, 12, 13, 16, 22]:
+				check(not tp._model._ego_hidden_meshes.is_empty(),
+						"Pilot %d must have cockpit/pilot upper geometry prepared for ego hide" % pid)
+				var hidden_ok := true
+				for em: MeshInstance3D in tp._model._ego_hidden_meshes:
+					if em.visible:
+						hidden_ok = false
+				check(hidden_ok, "Pilot %d upper obstructing meshes must be hidden in Mode.COCKPIT (unshaded)" % pid)
+			# Verify visible remaining cockpit vertices obey the Anakin-height upper sightline limit
+			# and retain substantial forward cockpit hull (regression guard for underslung cockpits like Clegg).
+			var eye_l := tp._model.rest_eye_local
+			var fwd_vis_verts := 0
+			for mi: MeshInstance3D in tp._model._cockpit_part.find_children("*", "MeshInstance3D", true, false):
+				if not mi.visible or mi.mesh == null or tp._model._ego_hidden_meshes.has(mi):
+					continue
+				var rel := PodModel._rel(mi, tp._model._lean)
+				var is_shown := PodModel._shown(mi, tp._model._lean)
+				for s in mi.mesh.get_surface_count():
+					for v: Vector3 in mi.mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX]:
+						var p := rel * v
+						if is_shown and p.z < eye_l.z - 0.1 * Pod.UNIT:
+							fwd_vis_verts += 1
+						var dxz := Vector2(p.x - eye_l.x, p.z - eye_l.z).length()
+						var y_lim := eye_l.y + minf(-0.04 * Pod.UNIT, PodModel.EGO_CLIP_SLOPE * dxz)
+						check(p.y <= y_lim + 0.015,
+								"Pilot %d remaining visible cockpit vertex exceeds Anakin-height clip (y=%.3f > lim=%.3f)" % [pid, p.y, y_lim])
+			if pid in [0, 1, 12, 16, 22]:
+				check(fwd_vis_verts >= 100,
+						"Pilot %d must retain substantial visible forward cockpit hull in Mode.COCKPIT (got %d)" % [pid, fwd_vis_verts])
+			tc.mode = ChaseCamera.Mode.NEAR
+			tc._update(1.0 / 60.0)
+			for em: MeshInstance3D in tp._model._ego_hidden_meshes:
+				check(em.visible, "Pilot %d upper cockpit must restore outside Mode.COCKPIT" % pid)
+			# Helmet-Cam roll cap & pitch stability vs steep bank & cockpit spring whip.
+			tc.mode = ChaseCamera.Mode.COCKPIT
+			tc._update(1.0 / 60.0)
+			tp.rotation_degrees.z = -60.0
+			if tp._model._turners.size() > 2:
+				tp._model._turners[2].rotation_degrees.x = 40.0
+			for _k in 30:
+				tc._update(1.0 / 30.0)
+			var cam_roll_deg := absf(rad_to_deg(asin(clampf(tc.global_basis.x.y, -1.0, 1.0))))
+			var cam_pitch_deg := absf(rad_to_deg(asin(clampf((-tc.global_basis.z).y, -1.0, 1.0))))
+			check(cam_roll_deg <= ChaseCamera.HELMET_ROLL_MAX_DEG + 0.5,
+					"Helmet-Cam roll must stay horizon-stabilized <= %.1f° under 60° bank (got %.2f°)" % [ChaseCamera.HELMET_ROLL_MAX_DEG, cam_roll_deg])
+			check(cam_pitch_deg < 4.0,
+					"Helmet-Cam heading must ignore 40° cockpit spring pitch whip (got %.2f°)" % cam_pitch_deg)
+			tc.free()
+			tp.free()
+
+	if not failed:
+		print("PASS in-race cockpit camera Helmet-Cam stabilization, eye reset, and ego geometry clipping")
 	get_tree().quit(1 if failed else 0)

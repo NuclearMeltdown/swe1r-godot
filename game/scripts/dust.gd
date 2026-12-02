@@ -595,14 +595,17 @@ func _kick(pod: Pod, st: Dictionary, _dt: float) -> void:
 			r.has_live = false
 		return
 	var u := Pod.UNIT
+	var use_interp := pod.is_inside_tree() and get_tree().physics_interpolation
+	var pod_ixf := pod.get_global_transform_interpolated() if use_interp else pod.global_transform
+	var pod_pos := pod_ixf.origin
 	var down := -pod.up if pod.magnet else Vector3.DOWN
-	var g0 := pod.global_position / u + down * pod.ground_dist     # ground under the pod, units
+	var g0 := pod_pos / u + down * pod.ground_dist     # ground under the pod, units
 	var n := pod.up.normalized()
 	if absf(n.y) < 0.05 or n.y <= 0.8:
 		for r: SandRibbon in st.get("ribbons", []):
 			r.has_live = false
 		return
-	var b := pod.global_basis
+	var b := pod_ixf.basis
 	var fwd := -b.z
 	var right := fwd.cross(n).normalized()
 	var front := n.cross(right).normalized()
@@ -621,16 +624,17 @@ func _kick(pod: Pod, st: Dictionary, _dt: float) -> void:
 	var eng_n := 0
 	var eng_max_x := 0.0
 	if pod._model != null and not pod._model._exhausts.is_empty():
-		var inv_b := pod.global_basis.inverse()
+		var inv_b := b.inverse()
 		for i in pod._model._exhausts.size():
 			var ex := pod._model._exhausts[i]
 			if not ex.visible:
 				continue
 			var q_ex := pod._model._ex_q[i] if i < pod._model._ex_q.size() else 1.0
 			var ov := pod._model._ex_overhang[i] if i < pod._model._ex_overhang.size() else 0.0
-			var ex_back := ex.global_basis.z.normalized()
-			var tail_world := ex.global_position + ex_back * (maxf(ov * 0.65, 0.40 * q_ex) + 0.55)
-			var tail_local := inv_b * (tail_world - pod.global_position)
+			var ex_ixf := ex.get_global_transform_interpolated() if (use_interp and ex.is_inside_tree()) else ex.global_transform
+			var ex_back := ex_ixf.basis.z.normalized()
+			var tail_world := ex_ixf.origin + ex_back * (maxf(ov * 0.65, 0.40 * q_ex) + 0.55)
+			var tail_local := inv_b * (tail_world - pod_pos)
 			eng_z_sum += tail_local.z
 			eng_n += 1
 		for side_i in pod._model._fire_eng.size():
@@ -650,7 +654,7 @@ func _kick(pod: Pod, st: Dictionary, _dt: float) -> void:
 		cockpit_z = maxf(rear_ref_z + 0.25, cbox.get_center().z + cbox.size.z * 0.22)
 	var spd_t := clampf((pod.speed_value - 180.0) / 380.0, 0.0, 1.0)
 	var wake_z := lerpf(rear_ref_z + 0.15, cockpit_z, spd_t)
-	var center_p := pod.global_position / u + (pod.global_basis.z * wake_z) / u
+	var center_p := pod_pos / u + (b.z * wake_z) / u
 	var c_qy := (n.dot(g0) - n.x * center_p.x - n.z * center_p.z) / n.y
 	if center_p.y - c_qy > 0.0:
 		sources.append([Vector3(center_p.x, c_qy, center_p.z) * u, 0.0])
@@ -675,7 +679,7 @@ func _kick(pod: Pod, st: Dictionary, _dt: float) -> void:
 	var hw0 := apex_hw0 * lerpf(0.95, 1.15, k)
 	var hw1 := pod_half_w * lerpf(1.32, 1.74, spd_t) * (1.12 if (is_snow or is_water) else 1.0)
 	var puff_anchor_z := maxf(wake_z, rear_ref_z + 0.20)
-	var puff_p := pod.global_position / u + (pod.global_basis.z * puff_anchor_z) / u
+	var puff_p := pod_pos / u + (b.z * puff_anchor_z) / u
 	var p_qy := (n.dot(g0) - n.x * puff_p.x - n.z * puff_p.z) / n.y
 	var puff_base := Vector3(puff_p.x, p_qy, puff_p.z) * u
 	for idx in sources.size():

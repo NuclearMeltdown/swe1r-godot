@@ -23,6 +23,8 @@ var code_hidden := false
 var settings := {
 	"laps": 3,
 	"upgrade_level": 3,
+	"stats_mode": GameState.MP_STATS_BALANCED,
+	"base_pilot": 0,
 	"bots": true,
 	"ai_speed": 1,
 	"hardcore": false,
@@ -156,6 +158,10 @@ func set_setting(key: String, value: Variant) -> void:
 			settings.laps = clampi(int(value), 1, 5)
 		"upgrade_level":
 			settings.upgrade_level = clampi(int(value), 0, 5)
+		"stats_mode":
+			settings.stats_mode = GameState.MP_STATS_IDENTICAL if String(value) == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED
+		"base_pilot":
+			settings.base_pilot = clampi(int(value), 0, 22)
 		"bots":
 			settings.bots = bool(value)
 		"ai_speed":
@@ -181,6 +187,8 @@ func host_create_lobby(server_endpoint := "", preferred_code := "") -> Error:
 	settings = {
 		"laps": clampi(GameState.laps, 1, 5),
 		"upgrade_level": clampi(GameState.online_upgrade_level, 0, 5),
+		"stats_mode": GameState.MP_STATS_IDENTICAL if GameState.online_stats_mode == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED,
+		"base_pilot": clampi(GameState.online_base_pilot, 0, 22),
 		"bots": true,
 		"ai_speed": clampi(GameState.ai_speed, 0, 2),
 		"hardcore": GameState.hardcore,
@@ -672,6 +680,8 @@ func _enter_roulette_from_packet(packet: Dictionary) -> void:
 	settings = {
 		"laps": clampi(int(s.get("laps", 3)), 1, 5),
 		"upgrade_level": clampi(int(s.get("upgrade_level", 3)), 0, 5),
+		"stats_mode": GameState.MP_STATS_IDENTICAL if String(s.get("stats_mode", GameState.MP_STATS_BALANCED)) == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED,
+		"base_pilot": clampi(int(s.get("base_pilot", 0)), 0, 22),
 		"bots": bool(s.get("bots", true)),
 		"ai_speed": clampi(int(s.get("ai_speed", 1)), 0, 2),
 		"hardcore": bool(s.get("hardcore", false)),
@@ -698,6 +708,8 @@ func _enter_roulette_from_packet(packet: Dictionary) -> void:
 	GameState.online_seed = race_seed
 	GameState.online_bots = bool(settings.bots)
 	GameState.online_upgrade_level = int(settings.upgrade_level)
+	GameState.online_stats_mode = String(settings.stats_mode)
+	GameState.online_base_pilot = int(settings.base_pilot)
 	GameState.online_roster = roster
 	GameState.online_player_names = names_map
 	GameState.pilot = my_pilot
@@ -773,6 +785,8 @@ func _apply_lobby_snapshot(packet: Dictionary) -> void:
 		settings = {
 			"laps": clampi(int(s.get("laps", 3)), 1, 5),
 			"upgrade_level": clampi(int(s.get("upgrade_level", 3)), 0, 5),
+			"stats_mode": GameState.MP_STATS_IDENTICAL if String(s.get("stats_mode", GameState.MP_STATS_BALANCED)) == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED,
+			"base_pilot": clampi(int(s.get("base_pilot", 0)), 0, 22),
 			"bots": bool(s.get("bots", true)),
 			"ai_speed": clampi(int(s.get("ai_speed", 1)), 0, 2),
 			"hardcore": bool(s.get("hardcore", false)),

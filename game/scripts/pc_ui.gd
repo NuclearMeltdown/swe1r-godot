@@ -79,6 +79,7 @@ var sliders := {}             # id -> 0..100: class 6 value (+0x54c)
 var checked := {}             # id -> bool: class 10 state (element flag 0x20000), flipped on press
 var box_off := {}             # id -> true: class 10 row drawn without its box
 var popup := {}               # {id, items, sel}: a dropdown under its row, "pick" sends the choice
+var custom_draw: Callable = Callable()   # optional overlay drawn on top of page nodes (under popups)
 var _drag := -1               # slider held by the mouse
 var _list_drag := -1          # class-6 vertical list scrollbar held by the mouse
 var _list_drag_offset := 0.0
@@ -225,6 +226,7 @@ func _open(id: int) -> void:
 	checked.clear()
 	box_off.clear()
 	popup = {}
+	custom_draw = Callable()
 	_drag = -1
 	input_off = false
 	keys_off = false
@@ -886,6 +888,8 @@ func _draw() -> void:
 	var kids: Array = page_node.get("children", [])
 	for i in kids.size():
 		_draw_node(kids[i], _offset.get(i, Vector2.ZERO), k)
+	if custom_draw.is_valid():
+		custom_draw.call(self, k)
 	if not popup.is_empty():
 		_draw_popup(k)
 	if not dialog.is_empty():

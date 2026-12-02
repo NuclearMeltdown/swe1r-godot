@@ -194,14 +194,25 @@ func _ready() -> void:
 	tr01.mesh_unk1.append(8)
 	var unk8_mesh := tr01.mesh_unk1.size() - 1
 	pod01.cursor = SplineCursor.new(tr01)
+	var track_dir := pod01.cursor.matrix().basis.y
+	track_dir.y = 0.0
+	if track_dir.length_squared() < 1e-6:
+		track_dir = Vector3.FORWARD
+	else:
+		track_dir = track_dir.normalized()
+	pod01.global_basis = Basis.looking_at(track_dir, Vector3.UP)
 	pod01.checkpoint_count = 0
 	pod01.speed_value = 300.0
 	_check(not pod01.needs_guide_arrow(), "Guide arrow must hide when moving forward on lap")
+	pod01.speed_value = 40.0
+	_check(not pod01.needs_guide_arrow(), "Guide arrow must hide when stopped/slow but still facing forward")
 	pod01.checkpoint_count = 5
+	pod01.speed_value = 300.0
 	_check(pod01.needs_guide_arrow(), "Guide arrow must show when checkpoint_count > 4")
 	pod01.checkpoint_count = 0
 	pod01.speed_value = 40.0
-	_check(pod01.needs_guide_arrow(), "Guide arrow must show when speed_value < 60")
+	pod01.global_basis = Basis.looking_at(-track_dir, Vector3.UP)
+	_check(pod01.needs_guide_arrow(), "Guide arrow must show when slow and facing wrong way")
 	# Planet 1 Track 3 exclusion box check:
 	tr01.planet = 1
 	tr01.planet_track = 3
@@ -219,6 +230,7 @@ func _ready() -> void:
 	cam._update_guide_arrow(0.1)
 	_check(cam._guide_arrow != null and cam._guide_arrow.model_id == 71 and cam._guide_arrow.visible,
 			"ChaseCamera must show model 71 guide arrow when needs_guide_arrow is true")
+	pod01.global_basis = Basis.looking_at(track_dir, Vector3.UP)
 	pod01.speed_value = 300.0
 	pod01.checkpoint_count = 0
 	cam._update_guide_arrow(0.1)

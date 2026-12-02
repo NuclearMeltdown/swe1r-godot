@@ -6,6 +6,8 @@ extends Node3D
 const STEP := 3.0
 const LIGHT_STREAK_OVERLAY := preload("res://scripts/light_streaks.gd")
 const SLALOM_FLAG := preload("res://scripts/slalom_flag.gd")
+const FINISH_GATE_MODEL := 310
+const FINISH_BEAM_SHADER := preload("res://shaders/finish_gate_beam.gdshader")
 
 var curve := Curve3D.new()
 var width := 36.0
@@ -100,6 +102,10 @@ var _trig_fx_nodes := {}                 # FX slot index -> OrigModel (ModelArra
 var _fire_t := PackedFloat32Array([-1, -1, -1, -1, -1, -1, -1, -1])
 var _fire_at: Array[Vector3] = [Vector3(), Vector3(), Vector3(), Vector3(), Vector3(), Vector3(), Vector3(), Vector3()]
 var _fire_pod: Array = [null, null, null, null, null, null, null, null]
+var finish_gate: OrigModel = null
+var _finish_beam_mat: ShaderMaterial = null
+var _finish_gate_lights: Array[OmniLight3D] = []
+var _floodgate_forks: Dictionary = {}      # fork_node -> {trig, open_at_0, pos, anim_obj}
 
 
 ## points: Array of [Vector3 position, float bank_degrees]
@@ -291,7 +297,150 @@ func load_original(dir: String) -> String:
 		if mirrored:
 			beach.scale.x = -1.0
 		add_child(beach)
+	_index_floodgate_forks()
+	_spawn_finish_gate()
 	return info.name
+
+
+## Maps each Trigger 307 floodgate cluster (Aquilaris) to its fork node and which branch starts
+## open at a.time == 0 vs a.time == dur, matching mirrored geometry when track.mirrored is set.
+func _index_floodgate_forks() -> void:
+	_floodgate_forks.clear()
+	for ti in _trig.size():
+		var d: Dictionary = _trig[ti]
+		if int(d.type) != 307:
+			continue
+		var anim_objs: Array = d.get("anim", [])
+		if anim_objs.is_empty():
+			continue
+		var tc := AXES * _trig_c[ti]
+		if mirrored:
+			tc = MIR * tc
+		var best_f := -1
+		var best_d := 300.0
+		for f in node_count:
+			if next_count(f) != 2:
+				continue
+			var dist := tc.distance_to(node_pos[f])
+			if dist < best_d:
+				best_d = dist
+				best_f = f
+		if best_f < 0:
+			continue
+		var n0 := node_pos[next_of(best_f, 0)]
+		var n1 := node_pos[next_of(best_f, 1)]
+		var d0_t0 := INF
+		var d0_td := INF
+		var d1_t0 := INF
+		var d1_td := INF
+		var primary_obj := -1
+		for raw_oi in anim_objs:
+			var oi := int(raw_oi)
+			if oi < 0 or oi >= _obj_anims.size():
+				continue
+			for a: Dictionary in _obj_anims[oi]:
+				if int(a.type) != 9:
+					continue
+				var v: PackedFloat32Array = a.values
+				if v.size() < 6:
+					continue
+				if primary_obj < 0:
+					primary_obj = oi
+				var p0 := AXES * (_obj_base[oi] * Vector3(v[0], v[1], v[2]))
+				var pd := AXES * (_obj_base[oi] * Vector3(v[v.size() - 3], v[v.size() - 2], v[v.size() - 1]))
+				if mirrored:
+					p0 = MIR * p0
+					pd = MIR * pd
+				d0_t0 = minf(d0_t0, p0.distance_to(n0))
+				d0_td = minf(d0_td, pd.distance_to(n0))
+				d1_t0 = minf(d1_t0, p0.distance_to(n1))
+				d1_td = minf(d1_td, pd.distance_to(n1))
+				break
+		if primary_obj < 0:
+			continue
+		var open_at_0 := 1 if (d0_t0 < d0_td and d1_t0 > d1_td) else (0 if (d1_t0 < d1_td and d0_t0 > d0_td) else -1)
+		if open_at_0 >= 0:
+			_floodgate_forks[best_f] = {trig = ti, open_at_0 = open_at_0, pos = tc, anim_obj = primary_obj}
+
+
+## Returns which branch of fork_node will be open once the approaching pod crosses its Trigger 307,
+## or -1 if fork_node is not controlled by a Trigger 307 floodgate.
+func floodgate_open_branch(fork_node: int, pod_pos_u: Vector3, pod_speed: float = 400.0) -> int:
+	if not _floodgate_forks.has(fork_node):
+		return -1
+	var fg: Dictionary = _floodgate_forks[fork_node]
+	var ti := int(fg.trig)
+	var open_at_0 := int(fg.open_at_0)
+	var moving_to_dur := false
+	for a: Dictionary in _obj_anims[int(fg.anim_obj)]:
+		if int(a.type) in [8, 9]:
+			moving_to_dur = float(a.speed) > 0.0
+			break
+	var eta := clampf(pod_pos_u.distance_to(fg.pos) / maxf(pod_speed * 0.31, 100.0), 0.0, 2.0)
+	var will_flip := _trig_obj[ti] >= 0 and (_trig_t[ti] + eta) > 3.0
+	var target_at_dur := (not moving_to_dur) if will_flip else moving_to_dur
+	return (1 - open_at_0) if target_at_dur else open_at_0
+
+
+## swrObjJdge_SetupStartingGrid (0x46568f / 0x465d50..0x466364): places gate01_part (model 310)
+## at the start/finish spline matrix lifted +22 units (+6.11 m) and rotated 180° around up.
+## Replaces the flat 2D energy quad on nodes[2] with a physical 3D volumetric plasma beam.
+func _spawn_finish_gate() -> void:
+	if not FileAccess.file_exists("res://data/models/%d.json" % FINISH_GATE_MODEL):
+		return
+	var f := frame_at(0.0 if closed else length)
+	var gate := OrigModel.create(FINISH_GATE_MODEL)
+	gate.name = "FinishGate310"
+	gate.animate = true
+	var gate_basis := f.basis * Basis(Vector3.UP, PI)
+	gate.transform = Transform3D(gate_basis, f.origin + f.basis.y * (22.0 * Pod.UNIT))
+	add_child(gate)
+	finish_gate = gate
+	_finish_gate_lights.clear()
+	if gate.nodes.size() > 2:
+		var beam_node := gate.nodes[2]
+		for ch in beam_node.get_children():
+			if ch is MeshInstance3D:
+				(ch as MeshInstance3D).visible = false
+		var mat := ShaderMaterial.new()
+		mat.shader = FINISH_BEAM_SHADER
+		mat.render_priority = 4
+		_finish_beam_mat = mat
+		var box := BoxMesh.new()
+		box.size = Vector3.ONE
+		var beam := MeshInstance3D.new()
+		beam.name = "FinishBeamVol"
+		beam.mesh = box
+		beam.material_override = mat
+		beam.position = Vector3(-1.0, 0.0, 0.0)
+		beam.scale = Vector3(45.5, 6.5, 8.6)
+		beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		beam.extra_cull_margin = 16384.0
+		beam_node.add_child(beam)
+		for lx: float in [-11.0, 9.0]:
+			var gl := OmniLight3D.new()
+			gl.name = "FinishGateLight"
+			gl.position = Vector3(lx, 0.0, 0.0)
+			gl.omni_range = 16.0
+			gl.omni_attenuation = 1.25
+			gl.shadow_enabled = false
+			gl.distance_fade_enabled = true
+			gl.distance_fade_begin = 45.0
+			gl.distance_fade_length = 20.0
+			beam_node.add_child(gl)
+			_finish_gate_lights.append(gl)
+	set_finish_gate_color(Color(0.08, 1.0, 0.22, 0.90))
+
+
+## Tints the finish-gate 3D volumetric energy beam & local lights (countdown R/O/Y -> racing green).
+func set_finish_gate_color(c: Color) -> void:
+	if _finish_beam_mat != null:
+		_finish_beam_mat.set_shader_parameter("beam_color", Vector4(c.r, c.g, c.b, c.a))
+	for gl: OmniLight3D in _finish_gate_lights:
+		if is_instance_valid(gl):
+			gl.light_color = Color(c.r, c.g, c.b)
+			gl.light_energy = 1.65 * clampf(c.a, 0.0, 1.0)
+			gl.visible = c.a > 0.05
 
 
 ## Original viewport flags: every zone condition on a node's path must share a bit with the
@@ -599,9 +748,9 @@ func _finalize_emissive_lights(clusters: Dictionary) -> void:
 
 
 ## Adds soft overhead light spots + visible ceiling fixtures to enclosed non-glass tunnels
-## (Aquilaris / Sunken City T07 underwater tunnels and Oovo IV prison corridors where sunlight is blocked).
+## (Oovo IV prison corridors where sunlight is blocked; Aquilaris relies on camera auto-exposure).
 func _inject_tunnel_lights(vis: PackedByteArray, info: Dictionary, mats: Array) -> void:
-	if not (planet == 2 or planet == 6) or length <= 10.0:
+	if planet != 6 or length <= 10.0:
 		return
 	var grid := {}
 	const CELL_XZ := 32.0

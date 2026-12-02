@@ -79,21 +79,21 @@ Both comparison shots show the default **1999 Stock** visuals converted solely f
 
 ### Option A — Windows (`x64`)
 
-1. Download **`swe1r-godot-v0.1.1-win64.zip`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.1) and extract it to a writable folder.
-2. Run **`Launcher.bat`**. (Requires Python 3 on `PATH`, used inside an isolated local `.venv` with `pefile`.)
+1. Download **`swe1r-godot-v0.1.2-win64.zip`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.2) and extract it to a writable folder.
+2. Run **`SWE1R-Godot.exe`** (single GUI launcher executable — on first run it creates an isolated Python `.venv` with `pefile` if needed).
 3. Confirm your auto-detected **Steam** or **GOG** folder (or click **Browse...**), optionally toggle **Import existing saves** or the off-by-default **HD Packs**, and click **Patch & Install**.
-4. Click **Play Game** in the Launcher (or run **`Play.bat`** directly on future launches).
+4. Click **Play Game** in the Launcher (or run **`SWE1R-Godot.exe --play`** directly for shortcuts).
    - *Optional:* Having `ffmpeg` on `PATH` enables automatic conversion of the original intro/cutscene videos.
 
 ### Option B — Linux / Steam Deck (`x86_64`)
 
 Runs **natively on Linux** (Vulkan / OpenGL) — no `sudo`, `pacman`, Proton, or disabling SteamOS read-only mode required:
 
-1. Download **`swe1r-godot-v0.1.1-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.1) and extract it.
-2. In Desktop Mode (or terminal), run **`./Launcher.sh`**. On first launch it automatically downloads portable `uv`/Python and native Linux Godot 4.7.2 into local subfolders.
+1. Download **`swe1r-godot-v0.1.2-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.2) and extract it.
+2. In Desktop Mode (or terminal), run **`./SWE1R-Godot`** (single executable — on first launch it automatically downloads portable `uv`/Python and native Linux Godot 4.7.2 into local subfolders).
 3. Point the Launcher at your **Steam/Proton** or **GOG** install of *Star Wars Episode I: Racer*, configure optional save import or HD packs, and leave **Add SWE1R-Godot to Steam automatically after patching** checked (or click **Add to Steam** afterwards).
-4. Click **Patch & Install** — the Launcher backs up `shortcuts.vdf`, safely shuts down Desktop Steam (`steam -shutdown`) so edits are preserved, and adds a native Linux Non-Steam entry (no Proton) with extracted game icon. Switch back to **Gaming Mode** and launch directly.
-   - See [docs/steam-deck.md](docs/steam-deck.md) for the Steam Deck OLED performance preset details and manual fallback (`Play.sh` / `SWE1R-Godot.desktop`).
+4. Click **Patch & Install** — the Launcher backs up `shortcuts.vdf`, safely shuts down Desktop Steam (`steam -shutdown`) so edits are preserved, and adds a native Linux Non-Steam entry (`./SWE1R-Godot --play`, no Proton) with the official SWE1R cover artwork + a subtle Godot corner badge. Switch back to **Gaming Mode** and launch directly.
+   - See [docs/steam-deck.md](docs/steam-deck.md) for the Steam Deck OLED performance preset details and direct `--play` launch.
 
 ### Option C — Running from Source
 
@@ -102,10 +102,10 @@ git clone https://github.com/NuclearMeltdown/swe1r-godot.git
 cd swe1r-godot
 ```
 
-- **Windows:** run `Launcher.bat`
-- **Linux / Steam Deck:** run `./Launcher.sh`
+- **Windows:** run `python tools/bootstrap.py --launch` (or build the single launcher EXE via `python tools/build_launchers.py`)
+- **Linux / Steam Deck:** run `./SWE1R-Godot`
 
-Source checkouts omit large engine and extension binaries; `Launcher.bat` and `./Launcher.sh` automatically bootstrap portable Godot 4.7.2, `webrtc-native` 1.2.2, and `pefile` locally on first launch.
+Source checkouts omit large engine and extension binaries; `tools/bootstrap.py --launch` and `./SWE1R-Godot` automatically bootstrap portable Godot 4.7.2, `webrtc-native` 1.2.2, and `pefile` locally on first launch.
 
 ---
 
@@ -114,6 +114,6 @@ Source checkouts omit large engine and extension binaries; `Launcher.bat` and `.
 - **HD Pod Models (Optional):** [Digger-github/SWE1R-model-overhaul](https://github.com/Digger-github/SWE1R-model-overhaul)
 - **HD UI Fonts (Optional):** [tim-tim707/SW_RACER_RE](https://github.com/tim-tim707/SW_RACER_RE)
 - **WebRTC GDExtension:** [godotengine/webrtc-native](https://github.com/godotengine/webrtc-native) (MIT)
-- **Engine:** [Godot Engine 4.7](https://godotengine.org/) (MIT)
+- **Engine & Badge Icon:** [Godot Engine 4.7](https://godotengine.org/) (MIT; Godot logo © Andrea Calabró, CC-BY 4.0)
 - **Port Author:** [NuclearMeltdown](https://github.com/NuclearMeltdown)
 - **License:** [GNU General Public License v3.0](LICENSE)

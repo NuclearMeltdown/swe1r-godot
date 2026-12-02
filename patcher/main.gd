@@ -109,8 +109,8 @@ const STRINGS := {
 		"steam_chk": "Add SWE1R-Godot to Steam automatically after patching (Gaming Mode)",
 		"steam_btn_add": "ADD TO STEAM",
 		"steam_btn_upd": "UPDATE SHORTCUT",
-		"steam_note_idle": "Adds a native Linux Non-Steam shortcut (no Proton) via shortcuts.vdf. Closes Steam safely while saving — switch to Gaming Mode afterwards.",
-		"steam_note_ok": "✓ Registered in Steam — launch SWE1R-Godot directly from Gaming Mode (click Update to refresh path & icon).",
+		"steam_note_idle": "Adds a native Linux Non-Steam shortcut (no Proton) with SWE1R cover art + Godot badge via shortcuts.vdf. Closes Steam safely while saving.",
+		"steam_note_ok": "✓ Registered in Steam with SWE1R artwork + Godot badge — launch directly from Gaming Mode.",
 		"steam_starting": "Adding SWE1R-Godot to Steam (closing Steam safely if running) ...",
 		"btn_patch": "PATCH & INSTALL",
 		"btn_repatch": "RE-PATCH ASSETS",
@@ -154,8 +154,8 @@ const STRINGS := {
 		"steam_chk": "SWE1R-Godot nach dem Patchen automatisch zu Steam hinzufügen (Gaming Mode)",
 		"steam_btn_add": "ZU STEAM HINZUFÜGEN",
 		"steam_btn_upd": "SHORTCUT AKTUALISIEREN",
-		"steam_note_idle": "Legt einen nativen Linux-Steam-Eintrag (ohne Proton) in shortcuts.vdf an. Beendet Steam beim Speichern sicher — danach in den Gaming Mode wechseln.",
-		"steam_note_ok": "✓ In Steam eingetragen — starte SWE1R-Godot direkt aus dem Gaming Mode (Aktualisieren frischt Pfad & Icon auf).",
+		"steam_note_idle": "Legt einen nativen Linux-Steam-Eintrag (ohne Proton) samt SWE1R-Cover + Godot-Badge in shortcuts.vdf an. Beendet Steam beim Speichern sicher.",
+		"steam_note_ok": "✓ In Steam inkl. SWE1R-Cover + Godot-Badge eingetragen — direkt im Gaming Mode startbar.",
 		"steam_starting": "Füge SWE1R-Godot zu Steam hinzu (beendet laufendes Steam sicher) ...",
 		"btn_patch": "PATCHEN & EINRICHTEN",
 		"btn_repatch": "ASSETS NEU PATCHEN",
@@ -911,18 +911,29 @@ func _on_add_steam_pressed() -> void:
 		return
 	_progress_path = _root.path_join("installer-logs/progress-%d-steam.jsonl" % Time.get_ticks_msec())
 	var args := PackedStringArray(["-I", _root.path_join("tools/install_port.py"),
-		"steam-shortcut", "--target", _active_target(), "--close-steam", "--progress", _progress_path])
+		"steam-shortcut", "--target", _active_target(), "--godot", OS.get_executable_path(), "--close-steam", "--progress", _progress_path])
 	_spawn_tool("steam", args, _t("steam_starting"), 20.0)
 
 
 func _launch() -> void:
 	var tgt := _active_target()
 	if OS.get_name() == "Windows":
+		var exe := tgt.path_join("SWE1R-Godot.exe")
+		if FileAccess.file_exists(exe):
+			OS.create_process(exe, PackedStringArray(["--play"]), false)
+			return
 		var bat := tgt.path_join("Play.bat")
 		if not FileAccess.file_exists(bat):
 			bat = tgt.path_join("Spielen.bat")
-		OS.create_process("cmd.exe", PackedStringArray(["/c", bat]), false)
+		if FileAccess.file_exists(bat):
+			OS.create_process("cmd.exe", PackedStringArray(["/c", bat]), false)
+			return
+		OS.create_process(OS.get_executable_path(), PackedStringArray(["--path", tgt.path_join("game")]), false)
 	else:
+		var lin_bin := tgt.path_join("SWE1R-Godot")
+		if FileAccess.file_exists(lin_bin):
+			OS.create_process(lin_bin, PackedStringArray(["--play"]), false)
+			return
 		var sh := tgt.path_join("Play.sh")
 		if not FileAccess.file_exists(sh):
 			sh = tgt.path_join("Spielen.sh")

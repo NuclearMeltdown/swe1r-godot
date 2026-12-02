@@ -20,13 +20,11 @@ const DISC_STILL := [8, 10]
 const COCKPIT_Y := [-4.44, -11.5, -7.0, -5.52, -6.0, -4.54, -4.46, -4.22, -6.8, -5.9, -6.52, -3.9,
 		-7.36, -5.4, 0.0, -3.16, -7.36, -9.68, -6.08, -5.76, -7.68, -7.32, -4.94]
 ## Cockpit eye: EYE_HEAD units above the top of the pilot figure (else of the cockpit's centre
-## strip, EYE_STRIP of its width to each side). EYE_FRONT: a closed ring cockpit, the eye moves
-## forward at that height onto the cockpit's front edge; EYE_AHEAD: a sled the pilot sits deep
-## in, halfway there.
+## strip, EYE_STRIP of its width to each side). Tall canopies/noses above EGO_CLIP_SLOPE
+## (oriented to Anakin's cockpit front height) are cleanly split and hidden in ego view.
 const EYE_HEAD := 0.15
 const EYE_STRIP := 0.15
-const EYE_FRONT := [1]
-const EYE_AHEAD := [22]
+const EGO_CLIP_SLOPE := -0.075
 ## PoddAnimateEngines 0x470d88 / 0x4717bf check the pilot index for 14: that pod is one piece,
 ## cockpit and engines take the pod matrix unlagged, no binder, cables hidden.
 const ONE_PIECE := 14
@@ -99,8 +97,8 @@ const EXPLOSION_DRAG := 2.35
 const VOLUMETRIC_EXHAUST_SHADER := """
 shader_type spatial;
 render_mode unshaded, blend_mix, depth_test_disabled, depth_draw_never, cull_front, shadows_disabled;
-uniform vec4 core_col : source_color = vec4(1.0, 0.50, 0.09, 1.0);
-uniform vec4 outer_col : source_color = vec4(0.76, 0.21, 0.015, 1.0);
+uniform vec4 core_col : source_color = vec4(1.0, 0.56, 0.14, 1.0);
+uniform vec4 outer_col : source_color = vec4(0.88, 0.25, 0.02, 1.0);
 uniform vec3 nozzle_shape = vec3(2.0, 0.24, 0.24);
 uniform float nozzle_prof[64];
 uniform float box_pad = 1.14;
@@ -108,6 +106,10 @@ uniform float power = 0.9;
 uniform float emission = 0.65;
 uniform float flicker_amount = 1.0;
 uniform float dist_fade = 1.0;
+uniform float idle_glow = 0.55;
+uniform float plume_amt = 1.0;
+uniform float plug_frac = 0.0;
+uniform float ring_inner = 0.0;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 varying vec3 v_world_pos;
 
@@ -178,18 +180,24 @@ void fragment() {
 	vec3 accum = vec3(0.0);
 	float trans = 1.0;
 	float flk = clamp(flicker_amount, 0.0, 1.0);
+	float p_amt = clamp(plume_amt, 0.0, 1.0);
+	float i_glow = clamp(idle_glow, 0.0, 1.0);
 
 	for (int i = 0; i < STEPS; i++) {
 		float t = t_near + (float(i) + jitter) * dt;
 		vec3 p = cam_l + rd_l * t;
 		float s = clamp(p.z + 0.5, 0.0, 1.0);
+		float s_vis = clamp((s - plug_frac * 0.65) / max(1.0 - plug_frac * 0.65, 0.32), 0.0, 1.0);
+		float s_cone = mix(s, s_vis, smoothstep(0.0, 0.12, plug_frac) * 0.25);
 		float is_box = smoothstep(3.0, 4.0, nozzle_shape.x);
-		float end_tx = clamp(nozzle_shape.y * 0.30 + 0.60, 0.66, 0.82);
-		float end_ty = clamp(nozzle_shape.z * 0.30 + 0.60, 0.66, 0.82);
-		end_tx = mix(end_tx, 0.90, is_box);
-		end_ty = mix(end_ty, 0.72, is_box);
-		float tx = mix(1.0, end_tx, pow(s, 0.85));
-		float ty = mix(1.0, end_ty, pow(s, 0.85));
+		float ring_tap = smoothstep(0.05, 0.25, ring_inner) * (1.0 - is_box);
+		float cone_t = pow(s_cone, 1.25);
+		float end_tx = clamp(nozzle_shape.y * 0.18 + 0.56, 0.56, 0.72);
+		float end_ty = clamp(nozzle_shape.z * 0.18 + 0.56, 0.56, 0.72);
+		end_tx = mix(mix(end_tx, 0.28, ring_tap), 0.76, is_box);
+		end_ty = mix(mix(end_ty, 0.28, ring_tap), 0.48, is_box);
+		float tx = mix(1.0, end_tx, cone_t * p_amt);
+		float ty = mix(1.0, end_ty, cone_t * p_amt);
 		vec2 uv = (p.xy * (2.0 * box_pad)) / vec2(max(tx, 0.06), max(ty, 0.06));
 		float r_uv = length(uv);
 		float ang = atan(uv.y, uv.x);
@@ -198,90 +206,95 @@ void fragment() {
 		int i0 = clamp(int(floor(fb)), 0, 63);
 		int i1 = (i0 + 1) & 63;
 		float r_prof = mix(nozzle_prof[i0], nozzle_prof[i1], fract(fb));
-		float r_bound = mix(r_prof, min(r_prof + 0.08, 0.90), pow(s, 2.0) * 0.20);
+		float r_bound = mix(r_prof, clamp(r_prof * 0.25 + 0.72, 0.68, 1.08), smoothstep(0.02, 0.28, s) * p_amt);
 		float nr_polar = r_uv / max(r_bound, 0.12);
 		float p_box = clamp(nozzle_shape.x, 4.0, 6.0);
 		vec2 a_uv = max(abs(uv), vec2(1e-4));
 		float nr_box = pow(pow(a_uv.x, p_box) + pow(a_uv.y, p_box), 1.0 / p_box);
 		float nr = mix(nr_polar, nr_box, is_box);
-		if (nr < 1.26) {
-			vec2 n_xy = mix(vec2(sin(ang) * 1.4, cos(ang) * 1.4), vec2(uv.x * 2.5, uv.y * 2.1), is_box);
-			vec2 f_xy = mix(vec2(sin(ang) * 2.6 + uv.x * 1.1, cos(ang) * 2.6 + uv.y * 1.1), vec2(uv.x * 3.3, uv.y * 2.6), is_box);
-			vec2 fh_xy = mix(vec2(sin(ang) * 5.6 - uv.x * 2.0, cos(ang) * 5.6 + uv.y * 2.0), vec2(-uv.x * 5.2, uv.y * 4.4), is_box);
-			float n_coarse = vnoise3(vec3(n_xy, s * 5.4 - TIME * 54.0));
-			float n_med = vnoise3(vec3(uv.x * 4.6 + 7.1, uv.y * 4.6 - 3.4, s * 8.8 - TIME * 78.0));
-			float n_streak = vnoise3(vec3(f_xy * 0.9, s * 4.6 - TIME * 92.0));
-			float n_fine = vnoise3(vec3(uv.x * 5.8 + 3.1, uv.y * 5.8 - 1.9, s * 11.0 - TIME * 116.0));
-			float chunk = clamp(n_coarse * 0.66 + n_med * 0.34, 0.0, 1.0);
-			float pulse = 0.80 + 0.44 * vnoise3(vec3(0.4, 0.9, s * 3.5 - TIME * 62.0));
-			float tail_t = smoothstep(0.28, 0.98, s);
-			float fray_lo = vnoise3(vec3(f_xy, s * 4.7 - TIME * 70.0));
-			float fray_hi = vnoise3(vec3(fh_xy, s * 10.2 - TIME * 108.0));
-			float fray = clamp(fray_lo * 0.62 + fray_hi * 0.38, 0.0, 1.0);
-			float tongue_end = mix(0.56, 0.99, smoothstep(0.18, 0.82, fray));
-			float tail_fade = 1.0 - smoothstep(tongue_end - 0.28, tongue_end, s);
-			float tail_shred = mix(1.0, smoothstep(0.24, 0.78, fray), tail_t * mix(0.76, 0.88, flk));
-			float boost_c = smoothstep(0.22, 0.78, n_streak * 0.56 + n_fine * 0.44);
-			float boost_pulse = 0.74 + 0.48 * vnoise3(vec3(0.7, 1.3, s * 5.4 - TIME * 94.0));
-			float boost_dens = clamp(0.26 + 1.52 * boost_c, 0.22, 1.82) * boost_pulse;
-			vec2 box_p = vec2(uv.x * 4.6, uv.y * 1.0);
-			float b_spd = mix(34.0, 24.0, flk);
-			vec3 bw_a = vec3(box_p.x * 0.95, box_p.y * 1.25, s * 3.8 - TIME * b_spd * 0.9);
-			vec3 bw_b = vec3(box_p.x * 2.1 + 4.7, box_p.y * 2.2 - 1.9, s * 7.2 - TIME * b_spd * 1.45);
-			float b_wx = (vnoise3(bw_a + vec3(TIME * 6.8, 1.3, 0.0)) - 0.5) * 2.0;
-			float b_wy = (vnoise3(bw_a + vec3(-TIME * 5.4, 7.9, 2.7)) - 0.5) * 2.0;
-			float b_wz = (vnoise3(bw_b + vec3(3.1, TIME * 8.2, 0.0)) - 0.5) * 2.0;
-			float b_wamp = smoothstep(0.02, 0.42, s) * mix(0.28, 0.54, flk);
-			vec2 w_bp = box_p + vec2(b_wx, b_wy) * b_wamp;
-			float w_ux = clamp(w_bp.x / 4.6, -1.25, 1.25);
-			float w_uy = w_bp.y;
-			float bay_s = 0.5 - 0.5 * cos(clamp(w_ux, -1.0, 1.0) * 3.14159265 * 4.0);
-			float bay_split = smoothstep(0.06, 0.52, s);
-			float bay_m = mix(0.84 + 0.16 * bay_s, 0.22 + 0.95 * pow(bay_s, 0.72), bay_split);
-			float x_wall = 1.0 - smoothstep(0.76, 0.98, abs(uv.x) - b_wx * 0.08 * smoothstep(0.10, 0.50, s));
-			float b_tongue_n = vnoise3(vec3(w_bp.x * 1.35 + TIME * 4.2, w_bp.y * 1.1, s * 2.8 - TIME * b_spd * 1.1)) * 0.58
-					+ vnoise3(vec3(w_bp.x * 3.1 - TIME * 7.5, w_bp.y * 2.6 + 2.3, s * 6.4 - TIME * b_spd * 1.6)) * 0.42;
-			float b_boil = vnoise3(vec3(w_bp.x * 2.2 - TIME * 5.8, w_bp.y * 2.4 + TIME * 4.9, s * 6.5 + b_wz * 0.45 * b_wamp - TIME * b_spd * 1.3));
-			float y_fall = pow(clamp(1.0 - abs(w_uy) * (1.02 + 0.12 * s) + (b_tongue_n - 0.5) * 0.22 * smoothstep(0.08, 0.45, s), 0.0, 1.0), 1.30);
-			float slot_arch = 1.0 - 0.30 * uv.x * uv.x;
-			float b_end = clamp(slot_arch * mix(0.42, 0.98, smoothstep(0.16, 0.84, b_tongue_n)) * mix(0.78, 1.05, bay_s), 0.24, 0.99);
-			float b_axial = smoothstep(0.0, 0.035, s) * (1.0 - smoothstep(b_end - 0.26, b_end, s));
-			float b_shred = mix(1.0, smoothstep(0.20, 0.76, b_tongue_n * 0.6 + b_boil * 0.4), smoothstep(0.22, 0.90, s) * mix(0.70, 0.92, flk));
-			float rad_jit = (n_coarse - 0.5) * mix(0.22, 0.34, flk) + (n_fine - 0.5) * mix(0.18, 0.10, flk) + tail_t * (fray - 0.48) * mix(0.54, 0.66, flk);
-			float rad_box_fall = x_wall * y_fall * bay_m;
-			float rad_fall = mix(pow(clamp(1.0 - nr + rad_jit, 0.0, 1.0), mix(1.12, 1.24, flk)), rad_box_fall, is_box);
-			float axial = mix(smoothstep(0.0, 0.035, s) * pow(tail_fade, 0.75) * tail_shred, b_axial * b_shred, is_box);
-			float shock_boost = 0.96 + 0.08 * pow(0.5 + 0.5 * cos(s * 20.0 - TIME * 92.0), 3.0) * (1.0 - s * 0.55);
-			float shock_norm = 0.72 + 0.44 * pow(0.5 + 0.5 * cos(s * 18.0 - TIME * 68.0), 3.0) * (1.0 - s * 0.55);
-			float shock = mix(shock_boost, shock_norm, flk);
-			float grain_c = mix(smoothstep(0.30, 0.70, chunk), smoothstep(0.24, 0.76, b_boil * 0.58 + b_tongue_n * 0.42), is_box);
-			float grain_dens = mix(boost_dens, clamp(0.40 + 1.42 * grain_c, 0.36, 1.84) * pulse, flk);
-			float box_bevel = mix(1.0, 0.92 + 0.18 * (1.0 - abs(w_uy)), is_box);
-			float dens = rad_fall * axial * shock * grain_dens * clamp(power, 0.0, 1.48) * box_bevel;
-			float round_core = pow(clamp(1.0 - nr * 1.06, 0.0, 1.0), 1.60) * (1.0 - s * 0.30);
-			float box_core_w = pow(clamp(1.0 - abs(w_uy) * 1.15, 0.0, 1.0), 1.65) * x_wall * mix(0.75, 1.0, bay_s) * pow(clamp(1.0 - s * 1.25, 0.0, 1.0), 0.9);
+		if (nr < 1.12) {
+			vec2 f_xy = mix(vec2(sin(ang) * 2.2, cos(ang) * 2.2), vec2(uv.x * 3.0, uv.y * 2.2), is_box);
+			float n_low = vnoise3(vec3(f_xy * 0.75 + vec2(1.7, -2.3), s * 1.65 - TIME * 42.0));
+			float n_streak = vnoise3(vec3(f_xy * 1.35, s * 3.1 - TIME * 125.0));
+			float n_fine = vnoise3(vec3(uv.x * 5.6 + 3.1, uv.y * 5.6 - 1.9, s * 5.4 - TIME * 165.0));
+			float jet_flow = smoothstep(0.22, 0.82, n_streak * 0.58 + n_fine * 0.42);
+			float hum = 0.94 + 0.06 * sin(TIME * 76.0 + s * 3.2);
+			float shim = (n_streak - 0.5) * mix(0.05, 0.14, flk) + (n_fine - 0.5) * 0.05;
+
+			float s_plug = clamp(s / max(plug_frac, 0.01), 0.0, 1.0);
+			float r_cone_wall = ring_inner * (1.0 - s_plug);
+			float cone_cut = mix(1.0, smoothstep(max(r_cone_wall - 0.08, 0.0), r_cone_wall + 0.12, nr + shim * 0.25), ring_tap * (1.0 - smoothstep(0.82, 1.0, s_plug)));
+
+			float tail_noise = n_low * 0.58 + n_streak * 0.42;
+			float edge_short = mix(1.0, 0.58, clamp(nr * 0.92, 0.0, 1.0));
+			float fade_end = clamp((0.54 + tail_noise * 0.44) * edge_short, 0.24, 0.98);
+			float fade_start = fade_end * 0.08;
+			float axial_round = smoothstep(0.0, 0.04, s) * pow(smoothstep(fade_end, fade_start, s_vis), 1.25);
+
+			float bay_s = 0.5 - 0.5 * cos(clamp(uv.x, -1.0, 1.0) * 3.14159265 * 4.0);
+			float bay_split = smoothstep(0.05, 0.45, s);
+			float bay_m = mix(0.88 + 0.12 * bay_s, 0.30 + 0.75 * pow(bay_s, 0.80), bay_split);
+			float x_wall = 1.0 - smoothstep(0.82, 1.03, abs(uv.x));
+			float y_fall = pow(clamp(1.0 - abs(uv.y) * (1.02 + 0.06 * s) + shim * 0.35, 0.0, 1.0), 1.35);
+			float slot_arch = 1.0 - 0.18 * uv.x * uv.x;
+			float box_fade_end = clamp((0.62 + tail_noise * 0.36) * slot_arch * mix(1.0, 0.62, clamp(abs(uv.y), 0.0, 1.0)), 0.28, 0.98);
+			float axial_box = smoothstep(0.0, 0.04, s) * pow(smoothstep(box_fade_end, box_fade_end * 0.14, s), 1.20);
+
+			float rad_round = pow(clamp(1.0 - nr * 0.94 + shim, 0.0, 1.0), 1.50) * cone_cut;
+			float rad_box = x_wall * y_fall * bay_m;
+			float rad_fall = mix(rad_round, rad_box, is_box);
+			float axial = mix(axial_round, axial_box, is_box);
+
+			// Standing supersonic Mach shock rings/diamonds tapering down the jet centerline
+			float mach_wave = pow(clamp(0.5 + 0.5 * cos(s_cone * 22.0 - 0.40 + sin(TIME * 42.0) * 0.25), 0.0, 1.0), 5.0);
+			float shock_env = (1.0 - smoothstep(fade_start, fade_end * 0.88, s_cone)) * smoothstep(0.03, 0.14, s_cone);
+			float core_axis = mix(clamp(1.0 - nr * 1.32, 0.0, 1.0) * cone_cut, clamp(1.0 - abs(uv.y) * 1.42, 0.0, 1.0) * x_wall * (0.45 + 0.55 * bay_s), is_box);
+			float shock_diamond = mach_wave * shock_env * core_axis * p_amt;
+
+			float round_core = pow(clamp(1.0 - nr * 1.22, 0.0, 1.0), 1.85) * (1.0 - s_cone * 0.35) * cone_cut;
+			float box_core_w = pow(clamp(1.0 - abs(uv.y) * 1.30, 0.0, 1.0), 1.80) * x_wall * mix(0.60, 1.0, bay_s) * pow(clamp(1.0 - s, 0.0, 1.0), 0.90);
 			float core_w = mix(round_core, box_core_w, is_box);
-			vec3 amber_outer = outer_col.rgb * 0.70;
-			vec3 amber_core = core_col.rgb * 0.84;
-			vec3 dark_amber = amber_outer * 0.38;
-			vec3 noisy_col = mix(dark_amber, amber_outer * 1.18, grain_c);
-			noisy_col = mix(noisy_col, amber_core * 1.22, clamp(core_w * (0.22 + 0.94 * grain_c), 0.0, 1.0));
-			vec3 uniform_col = mix(amber_outer * 0.44, amber_outer * 1.18, boost_c);
-			uniform_col = mix(uniform_col, amber_core * 1.24, clamp(core_w * (0.30 + 0.88 * boost_c), 0.0, 1.0));
-			vec3 col = mix(uniform_col, noisy_col, flk);
-			float step_sig = dens * dt * mix(21.0, 22.5, flk) * mix(1.0, 1.45, is_box);
+			float diamond_core = clamp(core_w * (0.52 + 1.40 * shock_diamond), 0.0, 1.0);
+
+			// Internal turbine nozzle glow recessed inside the exit shroud (strong even off-throttle)
+			float t_end = mix(plug_frac > 0.15 ? min(plug_frac * 0.38, 0.34) : 0.96, 0.32, p_amt);
+			float t_peak = mix(plug_frac > 0.15 ? 0.20 : 0.64, 0.10, p_amt);
+			float throat_env = smoothstep(0.0, mix(0.14, 0.03, p_amt), s) * smoothstep(t_end, t_peak, s);
+			float n_throat = vnoise3(vec3(f_xy * 1.35 + vec2(4.2, -1.3), s * 2.2 - TIME * 18.0));
+			float throat_ring = 0.82 + 0.22 * cos(nr * 5.2) + 0.18 * (n_throat - 0.5);
+			float hollow_ring = smoothstep(0.76, 0.88, nr) * (1.0 - smoothstep(0.95, 1.03, nr));
+			float throat_rad_base = pow(clamp(1.0 - nr * 0.92, 0.0, 1.0), 1.20) * cone_cut * (1.0 - is_box) + x_wall * pow(clamp(1.0 - abs(uv.y), 0.0, 1.0), 1.15) * is_box;
+			float throat_rad = mix(throat_rad_base, hollow_ring, smoothstep(0.15, 0.42, plug_frac) * (1.0 - p_amt));
+			float throat_core = pow(clamp(1.0 - nr * 1.35, 0.0, 1.0), 1.75) * cone_cut;
+			float plug_rim = 1.0 + plug_frac * (0.10 + 0.50 * smoothstep(0.45, 0.92, nr));
+			float throat_dens = throat_rad * throat_env * throat_ring * plug_rim * i_glow * mix(0.95, 1.15, core_w);
+
+			float plume_dens = rad_fall * axial * (0.58 + 0.52 * jet_flow + 1.15 * shock_diamond) * hum * clamp(power, 0.0, 1.55) * p_amt;
+			float dens = plume_dens + throat_dens * 0.72;
+
+			vec3 sheath_col = outer_col.rgb * (0.65 + 0.45 * jet_flow);
+			vec3 core_bright = core_col.rgb * (1.28 + 1.05 * shock_diamond);
+			vec3 plume_col = mix(sheath_col, core_bright, diamond_core) * (1.0 + emission * 1.42 + shock_diamond * 1.15);
+			vec3 throat_col = mix(outer_col.rgb * 1.35, core_col.rgb * 1.75, clamp(throat_core * 1.15, 0.0, 1.0)) * (1.35 + emission * 1.10);
+			float tw = clamp(throat_dens / max(plume_dens + throat_dens, 1e-4), 0.0, 1.0);
+			vec3 col = mix(plume_col, throat_col, tw);
+
+			float sig_plume = plume_dens * dt * mix(16.5, 13.5, flk) * mix(1.0, 1.38, is_box);
+			float sig_throat = throat_dens * dt * 22.0 * mix(1.0, 1.25, is_box);
+			float step_sig = sig_plume + sig_throat;
 			float step_a = 1.0 - exp(-step_sig);
-			accum += trans * col * (1.0 + emission) * step_a;
+			accum += trans * col * step_a;
 			trans *= exp(-step_sig);
 		}
 	}
 
-	float a = clamp((1.0 - trans) * dist_fade, 0.0, 0.985);
+	float a = clamp((1.0 - trans) * dist_fade, 0.0, 0.96);
 	if (a < 0.004) {
 		discard;
 	}
 	vec3 out_col = accum / max(1.0 - trans, 1e-4);
-	out_col = out_col / (vec3(1.0) + out_col * 0.52);
+	// Soft high-ceiling HDR roll-off keeps core bloom well above WorldEnvironment glow_hdr_threshold
+	out_col = out_col / (vec3(1.0) + out_col * 0.08);
 	ALBEDO = out_col;
 	ALPHA = a;
 }
@@ -526,6 +539,7 @@ void fragment() {
 const VOLUMETRIC_CONTRAIL_SHADER := """
 shader_type spatial;
 render_mode unshaded, blend_mix, depth_test_disabled, depth_draw_never, cull_front, shadows_disabled;
+uniform float dist_fade = 1.0;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 varying vec3 v_world_pos;
 varying vec3 v_cam_w;
@@ -567,6 +581,9 @@ void vertex() {
 }
 
 void fragment() {
+	if (dist_fade <= 0.005) {
+		discard;
+	}
 	vec3 dir_w = v_world_pos - v_cam_w;
 	float ray_len_w = length(dir_w);
 	if (ray_len_w < 1e-4) {
@@ -602,49 +619,55 @@ void fragment() {
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
 	float du = (u_far - u_near) / float(STEPS);
 	float world_scale_dt = du * ray_len_w;
+	float path_dt = min(world_scale_dt, 0.14);
 	vec3 accum = vec3(0.0);
 	float trans = 1.0;
 
 	vec3 cool_c = vec3(0.92, 0.93, 0.95);
-	vec3 warm_c = vec3(0.30, 0.30, 0.31);
-	vec3 soot_c = vec3(0.016, 0.016, 0.020);
+	vec3 warm_c = vec3(0.32, 0.31, 0.31);
+	vec3 soot_c = vec3(0.085, 0.082, 0.086);
 
 	for (int i = 0; i < STEPS; i++) {
 		float u = u_near + (float(i) + jitter) * du;
 		vec3 pl = v_cam_l + dir_l * u;
 		float cz = clamp(pl.z, -v_half_ratio, v_half_ratio);
-		float end_cap = (abs(pl.z) <= v_half_ratio || v_v_mid < 0.04 || v_v_mid > 0.96) ? 1.0 : 0.0;
+		float end_cap = (pl.z >= (v_v_mid < 0.05 ? -v_half_ratio * 1.02 : -v_half_ratio - 0.004)
+				&& pl.z <= v_half_ratio + 0.004) ? 1.0 : 0.0;
 		float s = clamp(0.5 * (pl.z / max(v_half_ratio, 0.01) + 1.0), 0.0, 1.0);
 		float rad = mix(v_r0, v_r1, s);
 		float cap_d = length(vec3(pl.xy * 2.0, (pl.z - cz) * 2.0)) / max(rad, 0.05);
 		if (cap_d < 1.18 && end_cap > 0.5) {
 			vec3 pw = v_cam_w + dir_w * u;
-			float n1 = c_noise3(pw * 0.95 - vec3(0.0, TIME * 0.45, 0.0));
-			float n2 = c_noise3(pw * 2.4 + vec3(4.2, -TIME * 0.85, 2.7));
-			float wisp = n1 * 0.65 + n2 * 0.35;
-			float radial = 1.0 - smoothstep(0.18, 1.05, cap_d - (wisp - 0.5) * 0.28);
+			float n1 = c_noise3(pw * 0.42 - vec3(0.0, TIME * 0.35, 0.0));
+			float n2 = c_noise3(pw * 1.15 + vec3(4.2, -TIME * 0.70, 2.7));
+			float wisp = n1 * 0.68 + n2 * 0.32;
 			float hot = mix(v_col.r, v_col.b, s);
 			float base_a = mix(v_col.g, v_col.a, s);
 			float soot_w = smoothstep(0.55, 0.92, hot);
-			float head_in = smoothstep(0.0, 0.07, v_v_mid);
-			float tail_out = pow(clamp(1.0 - v_v_mid, 0.0, 1.0), mix(1.30, 0.55, soot_w));
-			float dens = radial * base_a * head_in * tail_out * (0.65 + 0.85 * wisp);
+			float radial = 1.0 - smoothstep(mix(0.18, 0.14, soot_w), mix(1.05, 1.02, soot_w), cap_d - (wisp - 0.5) * mix(0.28, 0.22, soot_w));
+			float head_in = mix(smoothstep(0.0, 0.04, v_v_mid), 1.0, soot_w);
+			float soot_fade = pow(clamp(1.0 - v_v_mid / 0.68, 0.0, 1.0), 1.45);
+			float steam_fade = pow(clamp(1.0 - v_v_mid, 0.0, 1.0), 1.45);
+			float tail_out = mix(steam_fade, soot_fade, soot_w) * smoothstep(0.95, 0.58, v_v_mid);
+			float widen_comp = 1.0 + v_v_mid * 1.65 * soot_w;
+			float puff = mix(0.65 + 0.85 * wisp, 0.82 + 0.42 * smoothstep(0.15, 0.85, wisp), soot_w);
+			float dens = radial * base_a * head_in * tail_out * puff;
 			vec3 srgb = hot < 0.5
 					? mix(cool_c, warm_c, clamp(hot * 2.0, 0.0, 1.0))
 					: mix(warm_c, soot_c, clamp((hot - 0.5) * 2.0, 0.0, 1.0));
 			float lit_top = clamp(0.76 + 0.24 * (n1 - 0.35), 0.45, 1.08);
 			vec3 lin = pow(clamp(srgb, vec3(0.0), vec3(1.0)), vec3(2.2)) * lit_top;
-			float step_s = dens * mix(3.4, 6.8, soot_w) * max(world_scale_dt, 0.08 * du);
+			float step_s = (dens * mix(3.0, 4.15, soot_w) * max(path_dt, 0.08 * du)) / widen_comp;
 			accum += trans * lin * (1.0 - exp(-step_s));
 			trans *= exp(-step_s);
 		}
 	}
 
-	float a = clamp(1.0 - trans, 0.0, 1.0);
+	float a = clamp((1.0 - trans) * dist_fade, 0.0, 1.0);
 	if (a < 0.003) {
 		discard;
 	}
-	ALBEDO = accum / max(a, 1e-4);
+	ALBEDO = accum / max(1.0 - trans, 1e-4);
 	ALPHA = a;
 }
 """
@@ -1050,6 +1073,7 @@ void fragment() {
 
 class FirePlumeSim extends RefCounted:
 	var pos := PackedVector3Array()
+	var prev_pos := PackedVector3Array()
 	var vel := PackedVector3Array()
 	var temp := PackedFloat32Array()
 	var rad := PackedFloat32Array()
@@ -1061,6 +1085,7 @@ class FirePlumeSim extends RefCounted:
 
 	func _init() -> void:
 		pos.resize(FIRE_VOL_NODES)
+		prev_pos.resize(FIRE_VOL_NODES)
 		vel.resize(FIRE_VOL_NODES)
 		temp.resize(FIRE_VOL_NODES)
 		rad.resize(FIRE_VOL_NODES)
@@ -1075,6 +1100,7 @@ class FirePlumeSim extends RefCounted:
 		var last := mini(count, FIRE_VOL_NODES - 1)
 		for k in range(last, 1, -1):
 			pos[k] = pos[k - 1]
+			prev_pos[k] = prev_pos[k - 1]
 			vel[k] = vel[k - 1]
 			temp[k] = temp[k - 1]
 			rad[k] = rad[k - 1]
@@ -1082,6 +1108,7 @@ class FirePlumeSim extends RefCounted:
 			count += 1
 		var w_idx := mini(1, count - 1)
 		pos[w_idx] = p
+		prev_pos[w_idx] = p
 		vel[w_idx] = v
 		temp[w_idx] = t0
 		rad[w_idx] = r0
@@ -1089,7 +1116,8 @@ class FirePlumeSim extends RefCounted:
 	func step_plume(dt: float, anchor: Vector3, launch_vel: Vector3, wind_target_vel: Vector3,
 			buoy_scale: float, drag_rate: float, cool_rate: float, r0: float, r_max: float,
 			burning: bool, rng: RandomNumberGenerator, clamp_fwd := Vector3.ZERO,
-			max_fwd := 0.0, max_len := 0.0, grow_scale := 1.0, buoy_dir := Vector3.UP) -> void:
+			max_fwd := 0.0, max_len := 0.0, grow_scale := 1.0, buoy_dir := Vector3.UP,
+			crossflow_pow := 0.0) -> void:
 		var dt_s := maxf(dt, 0.0)
 		var has_clamp := clamp_fwd.length_squared() > 0.5
 		var fwd_dir := clamp_fwd.normalized() if has_clamp else Vector3.ZERO
@@ -1100,6 +1128,7 @@ class FirePlumeSim extends RefCounted:
 			intensity = minf(intensity + dt_s * 5.5, 1.0)
 			if count == 0:
 				pos[0] = anchor
+				prev_pos[0] = anchor
 				vel[0] = launch_vel
 				temp[0] = 1.0
 				rad[0] = r0
@@ -1112,7 +1141,8 @@ class FirePlumeSim extends RefCounted:
 				# Seed immediate downwind flame parcels on frame 1 so ignition is never empty.
 				for s in range(3, 0, -1):
 					var step_t := float(s) * 0.032
-					var seed_v := seed_base.lerp(wind_target_vel, 1.0 - exp(-drag_rate * step_t)) \
+					var seed_dw := pow(clampf(0.14 * float(s), 0.0, 1.0), crossflow_pow) if crossflow_pow > 0.0 else 1.0
+					var seed_v := seed_base.lerp(wind_target_vel, (1.0 - exp(-drag_rate * step_t)) * seed_dw) \
 							+ up_n * (buoy_scale * step_t)
 					var sp := anchor + seed_v * step_t
 					if has_clamp:
@@ -1121,6 +1151,7 @@ class FirePlumeSim extends RefCounted:
 							sp -= fwd_dir * (fp_s - max_fwd)
 					_emit_parcel(sp, seed_v, minf(r_max, r0 + 0.04 * float(s) * grow_scale), 1.0 - 0.14 * float(s))
 			pos[0] = anchor
+			prev_pos[0] = anchor
 			vel[0] = launch_vel
 			temp[0] = 1.0
 			rad[0] = r0
@@ -1132,7 +1163,9 @@ class FirePlumeSim extends RefCounted:
 
 		var drag_k := 1.0 - exp(-drag_rate * dt_s)
 		for k in range(1, count):
-			vel[k] = vel[k].lerp(wind_target_vel, drag_k)
+			prev_pos[k] = pos[k]
+			var drag_w := pow(clampf(1.0 - temp[k], 0.0, 1.0), crossflow_pow) if crossflow_pow > 0.0 else 1.0
+			vel[k] = vel[k].lerp(wind_target_vel, drag_k * drag_w)
 			vel[k] += up_n * ((buoy_scale * temp[k] + 1.8 * (1.0 - temp[k])) * dt_s)
 			pos[k] += vel[k] * dt_s
 			if has_clamp:
@@ -1170,6 +1203,7 @@ class FirePlumeSim extends RefCounted:
 
 class ContrailTrack extends RefCounted:
 	var pos := PackedVector3Array()
+	var prev_pos := PackedVector3Array()
 	var vel := PackedVector3Array()
 	var age := PackedFloat32Array()
 	var dur := PackedFloat32Array()
@@ -1183,6 +1217,7 @@ class ContrailTrack extends RefCounted:
 	var total_dist := 0.0
 	var has_live := false
 	var aspect := 1.0
+	var local_anchor := Vector3.ZERO
 	var live_pos := Vector3.ZERO
 	var live_col := Color.WHITE
 	var live_w0 := 0.4
@@ -1192,6 +1227,7 @@ class ContrailTrack extends RefCounted:
 
 	func _init() -> void:
 		pos.resize(CONTRAIL_MAX_PTS)
+		prev_pos.resize(CONTRAIL_MAX_PTS)
 		vel.resize(CONTRAIL_MAX_PTS)
 		age.resize(CONTRAIL_MAX_PTS)
 		dur.resize(CONTRAIL_MAX_PTS)
@@ -1244,6 +1280,7 @@ class ContrailTrack extends RefCounted:
 			count -= 1
 		var idx := (start + count) % CONTRAIL_MAX_PTS
 		pos[idx] = p
+		prev_pos[idx] = p
 		vel[idx] = v_emit
 		age[idx] = 0.0
 		dur[idx] = life
@@ -1258,6 +1295,7 @@ class ContrailTrack extends RefCounted:
 		var drag := exp(-2.8 * dt)
 		for k in count:
 			var idx := (start + k) % CONTRAIL_MAX_PTS
+			prev_pos[idx] = pos[idx]
 			age[idx] += dt
 			pos[idx] += vel[idx] * dt
 			vel[idx] = vel[idx] * drag + Vector3.UP * (0.35 * dt)
@@ -1310,15 +1348,13 @@ var _ex_cores: Array[MeshInstance3D] = []
 var _ex_core_mats: Array[ShaderMaterial] = []
 var _ex_core_entries: Array[Dictionary] = []
 var _ex_has_custom_shape := false
-var _headlights: Array[SpotLight3D] = []
-var _headlight_t := 0.0
-var _headlight_target := 0.0
-var _headlight_probe_acc := 0.0
-var _ray_q_headlight := PhysicsRayQueryParameters3D.new()
 var _trail_mi: MultiMeshInstance3D
 var _trail_mat: ShaderMaterial
 var _trails: Array[ContrailTrack] = []
 var _fire_trails: Array[ContrailTrack] = []
+var _trail_emit_cfg: Array[Dictionary] = []
+var _fire_emit_cfg: Array[Dictionary] = []
+var _trails_interp_driven := false
 var _trail_buf := PackedFloat32Array()
 var _trail_max_segs := 0
 var _trail_active_tris := 0
@@ -1367,6 +1403,7 @@ var _was_burning := PackedInt32Array([0, 0, 0, 0, 0, 0])
 var _debris_emitted := PackedByteArray() # turner pieces already thrown since the last respawn
 var _debris_was_dead := false
 var _debris_bodies: Array[RigidBody3D] = []
+var _debris_entries: Array[Dictionary] = []
 var _hardcore_bodies: Array[RigidBody3D] = []
 var _debris_burners: Array = []          # normal-mode burning debris controllers
 var _hardcore_burners: Array = []        # Hardcore persistent wreckage + burn->smoke->extinguished controllers
@@ -1392,6 +1429,9 @@ var _puppet := -1                        # pilot model (pod_data 'puppet')
 var _steer_v := PackedFloat32Array([0, 0, 0, 0, 0, 0, 0])  # spin, slots 0x2e, 0x2f, 0x20, 0x12, 0x23, 0x15
 var _steer_nodes: Array = []             # [OrigModel, node index, angle, value, factor]
 var eye: Node3D                          # cockpit camera position, moves with the cockpit
+var rest_eye_local := Vector3.ZERO       # eye position in pod space at rest (Helmet-Cam anchor)
+var _ego_hidden_meshes: Array[MeshInstance3D] = []
+var _ego_hidden_active := false
 
 
 func _init() -> void:
@@ -1474,6 +1514,7 @@ func _build_original(id: int, alt: int) -> bool:
 			_add_turner(quad[k + 2])
 	_cockpit_part = m.part(5)
 	_collect_exhaust(m)
+	_hide_stray_exhaust_sprites()
 	_fire_eng = [engines[0], engines[1]]
 	_eng_fx_mounts.clear()
 	for s_idx in 2:
@@ -1621,7 +1662,12 @@ func _flame_at(e: Node3D, turner: int) -> bool:
 	var up := cx.basis.z.normalized()
 	var right := up.cross(back).normalized()
 	var origin := cx * Vector3(cb.get_center().x, cb.end.y, cb.get_center().z)
-	var comps := _extract_nozzle_components(cone, _lean, origin, right, up, back)
+	var extra_cones: Array[MeshInstance3D] = []
+	for node: Node in e.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi != null and mi.mesh != null and not _is_exhaust_node(mi) and _shown(mi, _lean) and _has_tex_id(mi, [116]):
+			extra_cones.append(mi)
+	var comps := _extract_nozzle_components(cone, _lean, origin, right, up, back, extra_cones)
 	var rx := 0.14
 	var ry := 0.14
 	var noz_shape := Vector3(2.0, 0.24, 0.24)
@@ -1655,6 +1701,28 @@ func _flame_at(e: Node3D, turner: int) -> bool:
 	var r := sqrt(rx * ry)
 	cone.visible = false   # kept out of the hitbox fit (Pod) and overhang measure; _exhaust shows it
 	var overhang := _rear_overhang(e, origin, back)
+	if comps.size() > 1:
+		for c: Dictionary in comps:
+			var c_off: Vector3 = c.offset
+			var c_ctr := origin + right * c_off.x + up * c_off.y + back * c_off.z
+			var r_cyl := maxf(float(c.rx), float(c.ry)) * 1.45
+			var loc_ov := _comp_pipe_overhang(e, c_ctr, right, up, back, r_cyl)
+			if loc_ov > 0.12:
+				c.offset = c_off + Vector3(0.0, 0.0, loc_ov)
+				c["overhang"] = 0.0
+			else:
+				c["overhang"] = loc_ov
+	for c: Dictionary in comps:
+		var sh: Vector3 = c.shape
+		if sh.x < 3.5:
+			var c_off: Vector3 = c.offset
+			var c_ctr := origin + right * c_off.x + up * c_off.y + back * c_off.z
+			var plug := _measure_nozzle_plug(e, c_ctr, right, up, back, float(c.rx), float(c.ry))
+			c["ring_inner"] = float(plug.ring_inner)
+			c["plug_len"] = float(plug.plug_len)
+		else:
+			c["ring_inner"] = 0.0
+			c["plug_len"] = 0.0
 	var q := clampf(r / 0.52, 0.1, 2.5)
 	var light_z := clampf(maxf(minf(q, 1.6), overhang + 0.45), 0.35, 4.0)
 	_add_exhaust(Transform3D(Basis(right, up, back), origin),
@@ -1670,13 +1738,16 @@ static func _default_nozzle_prof() -> PackedFloat32Array:
 
 
 static func _extract_nozzle_components(cone: Node3D, lean_node: Node3D, origin: Vector3,
-		right: Vector3, up: Vector3, back: Vector3) -> Array[Dictionary]:
+		right: Vector3, up: Vector3, back: Vector3, extra_cones: Array[MeshInstance3D] = []) -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
-	if cone == null:
+	if cone == null and extra_cones.is_empty():
 		return out
-	var all: Array[Node] = cone.find_children("*", "MeshInstance3D", true, false)
+	var all: Array[Node] = cone.find_children("*", "MeshInstance3D", true, false) if cone != null else []
 	if cone is MeshInstance3D:
 		all.append(cone)
+	for ec: MeshInstance3D in extra_cones:
+		if not all.has(ec):
+			all.append(ec)
 	var tris: Array = []
 	for node: Node in all:
 		var mi := node as MeshInstance3D
@@ -1899,7 +1970,7 @@ func _rear_overhang(e: Node3D, origin: Vector3, back: Vector3) -> float:
 	if e is MeshInstance3D:
 		all.append(e)
 	for mi: MeshInstance3D in all:
-		if mi.mesh == null or not _shown(mi, _lean):
+		if mi.mesh == null or _is_exhaust_mesh(mi) or not _shown(mi, _lean):
 			continue
 		var xf := _rel(mi, _lean)
 		for s in mi.mesh.get_surface_count():
@@ -1907,6 +1978,124 @@ func _rear_overhang(e: Node3D, origin: Vector3, back: Vector3) -> float:
 			for v: Vector3 in verts:
 				max_proj = maxf(max_proj, ((xf * v) - origin).dot(back))
 	return max_proj
+
+
+func _comp_pipe_overhang(e: Node3D, c_center: Vector3, right: Vector3, up: Vector3, back: Vector3, r_cyl: float) -> float:
+	var max_proj := 0.0
+	var all: Array[Node] = e.find_children("*", "MeshInstance3D", true, false)
+	if e is MeshInstance3D:
+		all.append(e)
+	for node: Node in all:
+		var mi := node as MeshInstance3D
+		if mi == null or mi.mesh == null or _is_exhaust_mesh(mi) or not _shown(mi, _lean):
+			continue
+		var xf := _rel(mi, _lean)
+		for s in mi.mesh.get_surface_count():
+			var verts: PackedVector3Array = mi.mesh.surface_get_arrays(s)[Mesh.ARRAY_VERTEX]
+			for v: Vector3 in verts:
+				var dp := (xf * v) - c_center
+				if Vector2(dp.dot(right), dp.dot(up)).length() <= r_cyl:
+					max_proj = maxf(max_proj, dp.dot(back))
+	return max_proj
+
+
+static func _ray_max_z_at(tris: Array, px: float, py: float) -> float:
+	var best_z := -999.0
+	for tri: Array in tris:
+		var a: Vector3 = tri[0]
+		var b: Vector3 = tri[1]
+		var c: Vector3 = tri[2]
+		var v0x := c.x - a.x
+		var v0y := c.y - a.y
+		var v1x := b.x - a.x
+		var v1y := b.y - a.y
+		var v2x := px - a.x
+		var v2y := py - a.y
+		var den := v0x * v1y - v1x * v0y
+		if absf(den) < 1e-8:
+			continue
+		var u := (v2x * v1y - v1x * v2y) / den
+		var v := (v0x * v2y - v2x * v0y) / den
+		if u >= -1e-4 and v >= -1e-4 and (u + v) <= 1.0001:
+			var zh := (1.0 - u - v) * a.z + v * b.z + u * c.z
+			if zh > best_z:
+				best_z = zh
+	return best_z
+
+
+func _measure_nozzle_plug(e: Node3D, c_center: Vector3, right: Vector3, up: Vector3, back: Vector3,
+		rx: float, ry: float) -> Dictionary:
+	var all: Array[Node] = e.find_children("*", "MeshInstance3D", true, false)
+	if e is MeshInstance3D:
+		all.append(e)
+	var lim_x := rx * 1.15
+	var lim_y := ry * 1.15
+	var tris: Array = []
+	for node: Node in all:
+		var mi := node as MeshInstance3D
+		if mi == null or mi.mesh == null or _is_exhaust_mesh(mi) or not _shown(mi, _lean):
+			continue
+		var xf := _rel(mi, _lean)
+		for s in mi.mesh.get_surface_count():
+			var arrays := mi.mesh.surface_get_arrays(s)
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var idx_var = arrays[Mesh.ARRAY_INDEX]
+			var has_idx := idx_var is PackedInt32Array and not (idx_var as PackedInt32Array).is_empty()
+			var tri_n := ((idx_var as PackedInt32Array).size() if has_idx else verts.size()) / 3
+			for ti in tri_n:
+				var i0 := (idx_var as PackedInt32Array)[ti * 3 + 0] if has_idx else (ti * 3 + 0)
+				var i1 := (idx_var as PackedInt32Array)[ti * 3 + 1] if has_idx else (ti * 3 + 1)
+				var i2 := (idx_var as PackedInt32Array)[ti * 3 + 2] if has_idx else (ti * 3 + 2)
+				var d0 := (xf * verts[i0]) - c_center
+				var d1 := (xf * verts[i1]) - c_center
+				var d2 := (xf * verts[i2]) - c_center
+				var p0 := Vector3(d0.dot(right), d0.dot(up), d0.dot(back))
+				var p1 := Vector3(d1.dot(right), d1.dot(up), d1.dot(back))
+				var p2 := Vector3(d2.dot(right), d2.dot(up), d2.dot(back))
+				if maxf(p0.x, maxf(p1.x, p2.x)) < -lim_x or minf(p0.x, minf(p1.x, p2.x)) > lim_x:
+					continue
+				if maxf(p0.y, maxf(p1.y, p2.y)) < -lim_y or minf(p0.y, minf(p1.y, p2.y)) > lim_y:
+					continue
+				tris.append([p0, p1, p2])
+	if tris.is_empty():
+		return {ring_inner = 0.0, plug_len = 0.0}
+	var z_tip := _ray_max_z_at(tris, 0.0, 0.0)
+	if z_tip <= -0.10 or z_tip < -500.0:
+		return {ring_inner = 0.0, plug_len = 0.0}
+	var fracs := [0.20, 0.38, 0.54, 0.68, 0.82]
+	var ring_z := PackedFloat32Array()
+	ring_z.resize(fracs.size())
+	for k in fracs.size():
+		var fr := float(fracs[k])
+		var sum_z := 0.0
+		var hits := 0
+		for a_i in 8:
+			var ang := float(a_i) * (TAU / 8.0)
+			var h := _ray_max_z_at(tris, cos(ang) * rx * fr, sin(ang) * ry * fr)
+			if h > -500.0:
+				sum_z += h
+				hits += 1
+		ring_z[k] = (sum_z / float(hits)) if hits > 0 else -999.0
+	var z_rim := INF
+	if ring_z[3] > -500.0:
+		z_rim = minf(z_rim, ring_z[3])
+	if ring_z[4] > -500.0:
+		z_rim = minf(z_rim, ring_z[4])
+	if z_rim == INF:
+		z_rim = 0.0
+	var plug_h := z_tip - z_rim
+	if plug_h < 0.14:
+		return {ring_inner = 0.0, plug_len = 0.0}
+	var thresh := z_rim + plug_h * 0.22
+	var ring_in := 0.38
+	for k in range(fracs.size() - 1, -1, -1):
+		if ring_z[k] > -500.0 and ring_z[k] >= thresh:
+			ring_in = float(fracs[k])
+			if k + 1 < fracs.size() and ring_z[k + 1] > -500.0 and ring_z[k] > ring_z[k + 1] + 1e-4:
+				var frac_step := clampf((ring_z[k] - thresh) / (ring_z[k] - ring_z[k + 1]), 0.0, 1.0)
+				ring_in = lerpf(float(fracs[k]), float(fracs[k + 1]), frac_step)
+			break
+	return {ring_inner = clampf(ring_in, 0.38, 0.74), plug_len = maxf(z_tip, 0.0)}
 
 
 # Engine light at a nozzle (pod space, along at's +z), q = nozzle size against the placeholder's,
@@ -1964,6 +2153,7 @@ func _add_exhaust(at: Transform3D, q: float, side: int, turner := -1, light_z :=
 		mat.set_shader_parameter("nozzle_shape", comp.shape)
 		mat.set_shader_parameter("nozzle_prof", comp.prof)
 		mat.set_shader_parameter("box_pad", 1.20)
+		mat.set_shader_parameter("ring_inner", float(comp.get("ring_inner", 0.0)))
 		var core := MeshInstance3D.new()
 		core.mesh = _fire_box_mesh
 		core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -1987,6 +2177,9 @@ func _add_exhaust(at: Transform3D, q: float, side: int, turner := -1, light_z :=
 			shape = comp.shape,
 			prof = comp.prof,
 			star_mod = float(comp.star_mod),
+			overhang = float(comp.get("overhang", -1.0)),
+			ring_inner = float(comp.get("ring_inner", 0.0)),
+			plug_len = float(comp.get("plug_len", 0.0)),
 		})
 
 
@@ -2010,11 +2203,14 @@ func _collect_exhaust(m: OrigModel) -> void:
 		found.erase(main)
 		var cone: bool = _ex_parts[-1][4]
 		var mats: Array[ShaderMaterial] = []
-		for mi: MeshInstance3D in main.find_children("*", "MeshInstance3D", true, false):
-			for s in mi.mesh.get_surface_count():
-				var mat := mi.mesh.surface_get_material(s) as ShaderMaterial
-				if mat and not mats.has(mat) and not (cone and mats.size() > 0):
-					mats.append(mat)
+		for grp: Node in ([main] + found):
+			for mi: MeshInstance3D in grp.find_children("*", "MeshInstance3D", true, false):
+				if mi.mesh == null:
+					continue
+				for s in mi.mesh.get_surface_count():
+					var mat := mi.mesh.surface_get_material(s) as ShaderMaterial
+					if mat and not mats.has(mat):
+						mats.append(mat)
 		var step := 0.0
 		if cone and not mats.is_empty():
 			mats[0].set_shader_parameter("prim", Vector4.ONE)
@@ -2022,6 +2218,24 @@ func _collect_exhaust(m: OrigModel) -> void:
 			if res.x > 0.0:
 				step = floorf(res.x * 0.11) / res.x
 		_ex_parts[-1].append_array([found, mats, step])
+
+
+## Hides stray static 2D exhaust sprite meshes outside part28/29/42/43 (e.g. Boles Roor's
+## unindexed nozzle discs and Jinn Reeso's un-parted exhaust planes) without touching _ex_parts.
+func _hide_stray_exhaust_sprites() -> void:
+	for mi: MeshInstance3D in _lean.find_children("*", "MeshInstance3D", true, false):
+		if _is_exhaust_node(mi) or mi.mesh == null:
+			continue
+		var all_ex := mi.mesh.get_surface_count() > 0
+		for s in mi.mesh.get_surface_count():
+			var mat := mi.mesh.surface_get_material(s) as ShaderMaterial
+			if mat != null and int(mat.get_meta("tex_id", -1)) in [116, 117]:
+				mat.set_shader_parameter("opacity", 0.0)
+				mat.set_shader_parameter("emission_boost", 0.0)
+			else:
+				all_ex = false
+		if all_ex:
+			mi.visible = false
 
 
 # swrRace_UpdateEngineExhaust 0x46f2c0, once a frame (here a tick): power per side is the
@@ -2055,13 +2269,15 @@ func _exhaust(pod: Pod) -> void:
 	_side_p = (p + _side_p) * 0.5
 	var boost := pod.boosting or pod.start_boost
 	var heat_t := clampf((100.0 - pod.heat) / 100.0, 0.0, 1.0)
-	var col := Color(0.86, 0.46, 0.04)
-	if pod.heat < 50.0:
-		col = col.lerp(HOT_COL, clampf((50.0 - pod.heat) / 40.0, 0.0, 1.0))
-	elif boost:
-		col = Color(0.92, 0.52, 0.05)
-	var cone_tint := Color(1.0, 0.48, 0.18)
+	var col := Color(0.95, 0.36, 0.03)
 	if pod.heat < 45.0:
+		col = col.lerp(HOT_COL, clampf((45.0 - pod.heat) / 35.0, 0.0, 1.0))
+	elif boost:
+		col = Color(1.0, 0.58, 0.12)
+	var cone_tint := Color(0.96, 0.54, 0.14)
+	if boost:
+		cone_tint = Color(1.0, 0.78, 0.34)
+	elif pod.heat < 45.0:
 		cone_tint = cone_tint.lerp(Color(1.0, 0.22, 0.10), clampf((45.0 - pod.heat) / 35.0, 0.0, 1.0))
 	for e: Array in _ex_parts:
 		var pw: float = _side_p[e[3]]
@@ -2090,12 +2306,10 @@ func _exhaust(pod: Pod) -> void:
 			b.z *= sc
 			for mat in mats:
 				mat.set_shader_parameter("prim", Vector4(1.0, 1.0, 1.0, a))
-		var boost_fx := clampf(0.16 + pw * 0.26 + (0.28 if boost else 0.0), 0.0, 0.85) if not e[4] else 0.0
-		var base_op := 0.0 if e[4] else (0.04 if _ex_has_custom_shape else 0.28)
 		for mat in mats:
-			mat.set_shader_parameter("emission_boost", boost_fx)
+			mat.set_shader_parameter("emission_boost", 0.0)
 			mat.set_shader_parameter("tint", Vector3(cone_tint.r, cone_tint.g, cone_tint.b))
-			mat.set_shader_parameter("opacity", base_op)
+			mat.set_shader_parameter("opacity", 0.0)
 		e[1].set_node_basis(e[2], b)
 		var n: Node3D = e[0]
 		n.visible = true
@@ -2103,21 +2317,21 @@ func _exhaust(pod: Pod) -> void:
 			c.transform = n.transform
 			c.visible = true
 	var ex_outer := col
-	var core_inner := Color(0.98, 0.64, 0.12).lerp(Color(1.00, 0.72, 0.18), 0.75 if boost else 0.0)
-	if pod.heat < 35.0 and not boost:
-		core_inner = core_inner.lerp(Color(1.0, 0.30, 0.10), clampf((35.0 - pod.heat) / 30.0, 0.0, 0.7))
+	var core_inner := Color(1.0, 0.84, 0.42).lerp(Color(1.0, 0.97, 0.84), 0.95 if boost else 0.0)
+	if pod.heat < 45.0 and not boost:
+		core_inner = core_inner.lerp(Color(1.0, 0.68, 0.28), clampf((45.0 - pod.heat) / 35.0, 0.0, 0.85))
 	var light_cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	var d2_cam := light_cam.global_position.distance_squared_to(pod.global_position) if light_cam != null else 0.0
 	var light_near := light_cam == null or d2_cam <= 70.0 * 70.0
 	var ex_fade := 1.0 if light_cam == null else clampf(1.0 - (sqrt(d2_cam) - 65.0) / 45.0, 0.0, 1.0)
 	for i in _lights.size():
 		var pw: float = _side_p[_light_side[i]]
-		var l_vis := light_near and _exhausts[i].visible and not pod.dead and not pod.exploding and pw > 0.02
+		var l_vis := light_near and _exhausts[i].visible and not pod.dead and not pod.exploding
 		_lights[i].visible = l_vis
 		if l_vis:
-			var l_dim := 0.35 if pw <= 0.14 and not boost else 1.0
+			var l_dim := 0.24 if pw <= 0.14 and not boost else 1.0
 			_lights[i].light_color = ex_outer
-			_lights[i].light_energy = (0.16 + clampf(pw, 0.0, 1.35) * 0.44 + (0.36 if boost else 0.0)) * l_dim
+			_lights[i].light_energy = (0.20 + clampf(pw, 0.0, 1.35) * 0.46 + (0.42 if boost else 0.0)) * l_dim
 		else:
 			_lights[i].light_energy = 0.0
 	for ent: Dictionary in _ex_core_entries:
@@ -2135,32 +2349,54 @@ func _exhaust(pod: Pod) -> void:
 		var active := ex_fade > 0.01 and not pod.dead and not pod.exploding and _exhausts[idx].visible
 		core.visible = active
 		if active:
-			var box_pad := 1.20
+			var box_pad := 1.12
 			var is_box_nozzle := (ent.shape as Vector3).x >= 3.5
 			var base_l := clampf(float(ent.len), 0.26, 2.4)
-			var star_ext := 1.42 if float(ent.star_mod) >= 0.25 else 1.0
-			var ov := maxf(_ex_overhang[idx], 0.0) if idx < _ex_overhang.size() else 0.0
-			var min_clear := ov + (0.90 if is_box_nozzle else 0.28)
-			var full_l := clampf(maxf(base_l * 1.62 * star_ext, min_clear), 0.64, 1.65)
-			var stub_l := clampf(minf(float(ent.rx), float(ent.ry)) * 1.05, 0.14, 0.32)
-			var off_t := clampf((0.18 - eff_pw) / 0.10, 0.0, 1.0) if not boost else 0.0
-			var jet_l := full_l * (1.56 + 0.06 * _rng.randf()) if boost else maxf(full_l * eff_pw * (0.96 + 0.08 * _rng.randf()), stub_l)
-			if off_t > 0.0:
-				jet_l = lerpf(jet_l, stub_l, off_t)
-			var w_scale := (lerpf(0.84, 0.98, clampf(eff_pw, 0.0, 1.0)) * (1.01 if boost else 1.0)) if is_box_nozzle \
-					else (lerpf(0.80, 1.04, clampf(eff_pw, 0.0, 1.0)) * (1.06 if boost else 1.0))
-			var z_recess := -jet_l * 0.62 * off_t
+			var star_ext := 1.32 if float(ent.star_mod) >= 0.25 else 1.0
+			var comp_ov := float(ent.get("overhang", -1.0))
+			var ov := comp_ov if comp_ov >= 0.0 else (maxf(_ex_overhang[idx], 0.0) if idx < _ex_overhang.size() else 0.0)
+			var r_noz := sqrt(maxf(float(ent.rx) * float(ent.ry), 0.008))
+			var ring_in := float(ent.get("ring_inner", 0.0))
+			var plug_l := float(ent.get("plug_len", 0.0))
+			var is_gasgano_plug := _pilot == 11 and not is_box_nozzle and ov >= 0.45
+			var min_clear := ov + (0.90 if is_box_nozzle else 0.24)
+			var rad_l := clampf(r_noz * (3.75 if is_box_nozzle else 4.25), 0.56, 2.45)
+			var full_l := clampf(ov + 0.44, 1.05, 1.18) if is_gasgano_plug \
+					else clampf(maxf(lerpf(rad_l, base_l * 1.30 * star_ext, 0.18), min_clear), 0.56, 2.50)
+			var throat_l := clampf(r_noz * 0.85, 0.14, 0.36)
+			if is_gasgano_plug:
+				throat_l = maxf(throat_l, ov + 0.06)
+			var off_t := clampf((0.18 - eff_pw) / 0.14, 0.0, 1.0) if not boost else 0.0
+			var plume_amt := 1.0 - off_t
+			var boost_mul := (1.95 if is_gasgano_plug else 1.65) + 0.04 * _rng.randf()
+			var jet_l := full_l * boost_mul if boost \
+					else maxf(full_l * eff_pw * (0.98 + 0.04 * _rng.randf()), throat_l)
+			jet_l = lerpf(jet_l, throat_l, off_t)
+			var w_scale := (lerpf(0.84, 0.96, clampf(eff_pw, 0.0, 1.0)) * (0.98 if boost else 1.0)) if is_box_nozzle \
+					else (lerpf(0.82, 0.96, clampf(eff_pw, 0.0, 1.0)) * (1.02 if boost else 1.0))
+			if is_gasgano_plug:
+				w_scale = lerpf(w_scale * 1.04, 1.04, off_t)
+			var z_recess := lerpf(-minf(r_noz * 0.24, 0.14), -0.14 if is_gasgano_plug else -throat_l * 0.28, off_t)
 			core.scale = Vector3(float(ent.rx) * 2.0 * box_pad * w_scale, float(ent.ry) * 2.0 * box_pad * w_scale, jet_l)
 			core.position = (ent.offset as Vector3) + Vector3(0.0, 0.0, jet_l * 0.5 + z_recess)
 			var cmat := ent.mat as ShaderMaterial
-			cmat.set_shader_parameter("core_col", core_inner)
-			cmat.set_shader_parameter("outer_col", ex_outer)
-			var pw_u := lerpf(clampf(0.56 + eff_pw * 0.52 + (0.34 if boost else 0.0), 0.35, 1.46 if boost else 1.32), 0.52, off_t)
-			var em_u := lerpf(clampf(0.24 + eff_pw * 0.30 + (0.34 if boost else 0.0) + heat_t * 0.12, 0.18, 1.08 if boost else 0.94), 0.20, off_t)
+			var glow_outer := ex_outer.lerp(Color(0.95, 0.28, 0.02), off_t)
+			var glow_core := core_inner.lerp(Color(1.0, 0.74, 0.24), off_t)
+			cmat.set_shader_parameter("core_col", glow_core)
+			cmat.set_shader_parameter("outer_col", glow_outer)
+			var gas_pw_m := (0.84 if boost else 0.78) if is_gasgano_plug else 1.0
+			var gas_em_m := (0.62 if boost else 0.72) if is_gasgano_plug else 1.0
+			var pw_u := lerpf(clampf(0.52 + eff_pw * 0.46 + (0.42 if boost else 0.0), 0.38, 1.42 if boost else 1.18) * gas_pw_m, 0.62 if is_gasgano_plug else 0.55, off_t)
+			var em_u := lerpf(clampf(0.45 + eff_pw * 0.38 + (0.86 if boost else 0.0) + heat_t * 0.10, 0.32, 1.72 if boost else 0.98) * gas_em_m, 0.70 if is_gasgano_plug else 0.68, off_t)
 			cmat.set_shader_parameter("power", pw_u)
 			cmat.set_shader_parameter("emission", em_u)
-			cmat.set_shader_parameter("flicker_amount", 0.08 if boost else 1.0)
+			cmat.set_shader_parameter("flicker_amount", 0.08 if boost else 0.26)
 			cmat.set_shader_parameter("dist_fade", ex_fade)
+			cmat.set_shader_parameter("idle_glow", lerpf(0.55, 1.0, off_t))
+			cmat.set_shader_parameter("plume_amt", plume_amt)
+			var eff_plug_l := ov if is_gasgano_plug else plug_l
+			cmat.set_shader_parameter("ring_inner", ring_in)
+			cmat.set_shader_parameter("plug_frac", clampf(eff_plug_l / maxf(jet_l, 0.01), 0.0, 0.78) if (is_gasgano_plug or (ring_in > 0.05 and plug_l > 0.08)) else 0.0)
 			cmat.set_shader_parameter("nozzle_shape", ent.shape)
 			cmat.set_shader_parameter("box_pad", box_pad)
 
@@ -2276,7 +2512,7 @@ func _engine_fire(pod: Pod, dt: float) -> void:
 				r0, r_max, active_burn, _rng, Vector3.FORWARD, r0 * 0.25, max_len, 0.50, local_up)
 		var n_scale := clampf(0.95 / maxf(r0, 0.12), 1.35, 4.2)
 		_upload_fire_vol(sim, _fire_boxes[side], _fire_mats[side], near_cam and sim.count >= 2 and sim.intensity > 0.02,
-				wind_t, Vector3.RIGHT, Vector3.UP, Vector2.ONE, 1.0, 1.0, 26, 0.54, 0.92, max_flame_m, true, n_scale, local_up)
+				wind_t, Vector3.RIGHT, Vector3.UP, Vector2.ONE, 1.0, 1.0, 26, 0.54, 0.55, max_flame_m, true, n_scale, local_up)
 		var fl := _fire_lights[side]
 		if active_burn:
 			fl.position = hull_mid_local if hull_mid_local != Vector3.INF else (base_pos + p_nrm * (D * 0.30))
@@ -2295,6 +2531,24 @@ static func _is_exhaust_node(n: Node) -> bool:
 	return false
 
 
+static func _has_tex_id(mi: MeshInstance3D, ids: Array[int]) -> bool:
+	if mi == null or mi.mesh == null:
+		return false
+	for s in mi.mesh.get_surface_count():
+		var mat := mi.mesh.surface_get_material(s) as ShaderMaterial
+		if mat != null and int(mat.get_meta("tex_id", -1)) in ids:
+			return true
+	return false
+
+
+static func _is_exhaust_mesh(mi: MeshInstance3D) -> bool:
+	if mi == null:
+		return false
+	if _is_exhaust_node(mi):
+		return true
+	return _has_tex_id(mi, [116, 117])
+
+
 ## Samples outer-surface breach points & normals across each engine's actual 3D hull geometry
 ## in orthonormal meter rest space (_lean == _eng_fx_mounts[side]), partitioned front-mid / mid / rear-mid.
 func _sample_engine_hull(side: int, eng: Node3D) -> void:
@@ -2309,7 +2563,7 @@ func _sample_engine_hull(side: int, eng: Node3D) -> void:
 	var raw_tris: Array = []
 	for node: Node in all:
 		var mi := node as MeshInstance3D
-		if mi == null or mi.mesh == null or _is_exhaust_node(mi):
+		if mi == null or mi.mesh == null or _is_exhaust_mesh(mi):
 			continue
 		var xf := _rel(mi, _lean)
 		for s in mi.mesh.get_surface_count():
@@ -2345,7 +2599,7 @@ func _sample_engine_hull(side: int, eng: Node3D) -> void:
 		if nrm.dot(radial) < 0.0:
 			nrm = -nrm
 		var out_dir := radial.normalized()
-		if nrm.dot(out_dir) < 0.22 or out_dir.y < -0.35:
+		if nrm.dot(out_dir) < 0.22 or out_dir.y < -0.05:
 			continue
 		var min_norm := 0.48 if _pilot == 0 else 0.14
 		var norm_len := clampf((c.z - min_z) / span_z, 0.0, 0.999)
@@ -2382,7 +2636,7 @@ func _clone_engine_mats(side: int) -> Array[ShaderMaterial]:
 			all.append(root_n)
 		for node: Node in all:
 			var mi := node as MeshInstance3D
-			if mi == null or mi.mesh == null or _is_exhaust_node(mi):
+			if mi == null or mi.mesh == null or _is_exhaust_mesh(mi):
 				continue
 			for s in mi.mesh.get_surface_count():
 				var base := mi.get_active_material(s) as ShaderMaterial
@@ -2449,10 +2703,90 @@ func _sync_hull_fire_spots(side: int) -> void:
 		mat.set_shader_parameter("fire_spot_intensity", flick)
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	for side in 2:
 		if _hull_burn_mask[side] != 0:
 			_sync_hull_fire_spots(side)
+	_sync_interpolated_fx(delta)
+
+
+func _sync_interpolated_fx(delta: float) -> void:
+	if not is_inside_tree() or not get_tree().physics_interpolation:
+		return
+	var frac := Engine.get_physics_interpolation_fraction()
+	var dirty_trails := false
+	if _trails_interp_driven:
+		var step_dt := clampf(delta, 0.0, 0.05)
+		for i in mini(_trails.size(), _exhausts.size()):
+			var tr: ContrailTrack = _trails[i]
+			tr.step(step_dt)
+			var cfg: Dictionary = _trail_emit_cfg[i] if i < _trail_emit_cfg.size() else {}
+			if bool(cfg.get("active", false)) and _exhausts[i].is_inside_tree():
+				var local_a := cfg.local_anchor as Vector3
+				var wp := _exhausts[i].get_global_transform_interpolated() * local_a
+				tr.aspect = float(cfg.aspect)
+				tr.local_anchor = local_a
+				tr.push_anchor(wp, cfg.emit_vel as Vector3, cfg.col as Color, float(cfg.w0), float(cfg.w1),
+						float(cfg.life), float(cfg.step_dist), float(cfg.step_time))
+			else:
+				tr.has_live = false
+			if tr.has_live or tr.count >= 2:
+				dirty_trails = true
+		for k in _fire_trails.size():
+			var ft: ContrailTrack = _fire_trails[k]
+			ft.step(step_dt)
+			var cfg: Dictionary = _fire_emit_cfg[k] if k < _fire_emit_cfg.size() else {}
+			var side := k / 4
+			if bool(cfg.get("active", false)) and side < _eng_fx_mounts.size() and _eng_fx_mounts[side].is_inside_tree():
+				var local_a := cfg.local_anchor as Vector3
+				var wp := _eng_fx_mounts[side].get_global_transform_interpolated() * local_a
+				ft.aspect = 1.0
+				ft.local_anchor = local_a
+				ft.push_anchor(wp, cfg.emit_vel as Vector3, cfg.col as Color, float(cfg.w0), float(cfg.w1),
+						float(cfg.life), float(cfg.step_dist), float(cfg.step_time))
+			else:
+				ft.has_live = false
+			if ft.has_live or ft.count >= 2:
+				dirty_trails = true
+		if _trail_mi != null and (dirty_trails or _trail_active_tris > 0):
+			_flush_trails(1.0)
+	else:
+		for i in mini(_trails.size(), _exhausts.size()):
+			var tr: ContrailTrack = _trails[i]
+			if tr.has_live and _exhausts[i].is_inside_tree():
+				tr.live_pos = _exhausts[i].get_global_transform_interpolated() * tr.local_anchor
+			if tr.has_live or tr.count >= 2:
+				dirty_trails = true
+		for k in _fire_trails.size():
+			var ft: ContrailTrack = _fire_trails[k]
+			var side := k / 4
+			if ft.has_live and side < _eng_fx_mounts.size() and _eng_fx_mounts[side].is_inside_tree():
+				ft.live_pos = _eng_fx_mounts[side].get_global_transform_interpolated() * ft.local_anchor
+			if ft.has_live or ft.count >= 2:
+				dirty_trails = true
+		if dirty_trails and _trail_mi != null:
+			_flush_trails(frac)
+	for side in mini(_fire_sims.size(), _fire_boxes.size()):
+		_sync_local_fire_box(_fire_sims[side], _fire_boxes[side], _fire_mats[side], frac)
+	for side in _hull_breaches.size():
+		for b: Dictionary in _hull_breaches[side]:
+			_sync_local_fire_box(b.sim as FirePlumeSim, b.box as MeshInstance3D, b.mat as ShaderMaterial, frac)
+	if _flame_sim != null and _flame_box != null and _flame_mat != null:
+		_sync_local_fire_box(_flame_sim, _flame_box, _flame_mat, frac)
+
+
+func _sync_local_fire_box(sim: FirePlumeSim, box: MeshInstance3D, mat: ShaderMaterial, frac: float) -> void:
+	if sim == null or box == null or mat == null or not box.visible or sim.count < 2:
+		return
+	var nodes_u := []
+	nodes_u.resize(FIRE_VOL_NODES)
+	for k in FIRE_VOL_NODES:
+		if k < sim.count:
+			var p: Vector3 = sim.prev_pos[k].lerp(sim.pos[k], frac)
+			nodes_u[k] = Vector4(p.x, p.y, p.z, sim.rad[k])
+		else:
+			nodes_u[k] = Vector4(0.0, 0.0, 0.0, 0.0)
+	mat.set_shader_parameter("fire_nodes", nodes_u)
 
 
 func _step_hull_breaches(side: int, dt: float, kill: bool, near_cam: bool, status: PackedInt32Array,
@@ -2522,7 +2856,7 @@ func _step_hull_breaches(side: int, dt: float, kill: bool, near_cam: bool, statu
 		sim.step_plume(dt, anchor, launch_vel, wind_tgt, clampf(D * 3.2, 3.0, 5.6), 4.8, lerpf(3.2, 2.5, wind_t),
 				b_r0, b_rmax, act, _rng, Vector3(0.0, 0.0, -1.0), b_r0 * 0.25, b_max_len, 0.48, local_up)
 		_upload_fire_vol(sim, b.box, b.mat, near_cam and sim.count >= 2 and sim.intensity > 0.02,
-				wind_t, Vector3.RIGHT, Vector3.UP, Vector2.ONE, 1.0, 1.0, 18, 0.56, 0.85, b_max_flame, true, n_scale, local_up)
+				wind_t, Vector3.RIGHT, Vector3.UP, Vector2.ONE, 1.0, 1.0, 18, 0.56, 0.50, b_max_flame, true, n_scale, local_up)
 	if mask != 0 or not (_eng_cloned_mats[side] as Array).is_empty():
 		if mask != 0:
 			_clone_engine_mats(side)
@@ -2586,7 +2920,8 @@ func _ensure_fire_vols() -> void:
 func _ensure_flame_vol() -> void:
 	if _flame_sim != null:
 		return
-	var bundle := _create_vol_box("FlameJetVol", "FlameJetLight")
+	var mnt: Node3D = _eng_fx_mounts[1] if _eng_fx_mounts.size() > 1 and is_instance_valid(_eng_fx_mounts[1]) else null
+	var bundle := _create_vol_box("FlameJetVol", "FlameJetLight", mnt, mnt != null)
 	_flame_sim = bundle[0]
 	_flame_box = bundle[1]
 	_flame_mat = bundle[2]
@@ -2611,10 +2946,11 @@ func _upload_fire_vol(sim: FirePlumeSim, box: MeshInstance3D, mat: ShaderMateria
 	for k in FIRE_VOL_NODES:
 		if k < sim.count:
 			var p: Vector3 = sim.pos[k]
+			var pp: Vector3 = sim.prev_pos[k]
 			var r: float = sim.rad[k]
 			var pad := Vector3.ONE * (r * 1.75 * aspect_pad + 0.18)
-			bmin = bmin.min(p - pad)
-			bmax = bmax.max(p + pad)
+			bmin = bmin.min(p.min(pp) - pad)
+			bmax = bmax.max(p.max(pp) + pad)
 			nodes_u[k] = Vector4(p.x, p.y, p.z, r)
 			meta_u[k] = Vector4(sim.temp[k], sim.s_frac[k], sim.intensity, wind_t)
 		else:
@@ -2625,6 +2961,7 @@ func _upload_fire_vol(sim: FirePlumeSim, box: MeshInstance3D, mat: ShaderMateria
 	var xf := Transform3D(Basis.from_scale(bsize), bcenter)
 	if is_local:
 		box.transform = xf
+		box.reset_physics_interpolation()
 	else:
 		box.global_transform = xf
 	mat.set_shader_parameter("box_min", bcenter - bsize * 0.5)
@@ -2688,9 +3025,34 @@ func flame_jet_offsets() -> Dictionary:
 	var tail_idx := _flame_sim.count - 1
 	return {
 		count = _flame_sim.count,
-		near_off = _flame_sim.pos[near_idx] - origin,
-		tail_off = _flame_sim.pos[tail_idx] - origin,
+		near_off = fire_node_world_pos(1, _flame_sim, near_idx) - origin,
+		tail_off = fire_node_world_pos(1, _flame_sim, tail_idx) - origin,
 	}
+
+
+func is_flame_firing() -> bool:
+	return not _flame.is_empty() and bool(_flame.get("on", false)) and float(_flame.get("life", 0.0)) > 3.0
+
+
+func flame_jet_points(pod: Pod) -> Array[Vector3]:
+	if _flame_sim != null and _flame_sim.count >= 3 and _flame_sim.intensity > 0.02:
+		var mid_idx := mini(_flame_sim.count / 2, _flame_sim.count - 1)
+		var tail_idx := _flame_sim.count - 1
+		return [
+			fire_node_world_pos(1, _flame_sim, 0),
+			fire_node_world_pos(1, _flame_sim, mid_idx),
+			fire_node_world_pos(1, _flame_sim, tail_idx),
+		]
+	var right_dir := pod.global_basis.x.normalized()
+	var back_dir := pod.global_basis.z.normalized()
+	var p0 := pod.global_position + (-pod.global_basis.z + 5.0 * pod.global_basis.x) * Pod.UNIT
+	var engine := _fire_eng[1] if _fire_eng.size() > 1 and is_instance_valid(_fire_eng[1]) else null
+	if engine != null:
+		var g := engine.global_transform
+		right_dir = g.basis.x.normalized()
+		back_dir = -g.basis.y.normalized()
+		p0 = g.origin + 0.5 * g.basis.y + 1.65 * g.basis.x
+	return [p0, p0 + right_dir * 4.5, p0 + right_dir * 5.2 + back_dir * 2.2]
 
 
 ## swrRace_SpawnFlameAttack (0x46ba30): Volumetric physical flamethrower from Sebulba's right engine.
@@ -2736,6 +3098,7 @@ func _flame_fire(pod: Pod, dt: float) -> void:
 		return
 	_ensure_flame_vol()
 	var engine := _fire_eng[1] if _fire_eng.size() > 1 and is_instance_valid(_fire_eng[1]) else null
+	var mnt: Node3D = _eng_fx_mounts[1] if _eng_fx_mounts.size() > 1 and is_instance_valid(_eng_fx_mounts[1]) else null
 	var pod_world_vel := pod.velocity_dir * Pod.UNIT
 	var air_speed := pod_world_vel.length()
 	var wind_t := clampf(air_speed / 28.0, 0.0, 1.0)
@@ -2743,37 +3106,49 @@ func _flame_fire(pod: Pod, dt: float) -> void:
 	var near_cam := cam == null or cam.global_position.distance_squared_to(pod.global_position) <= 180.0 * 180.0
 	var right_dir := pod.global_basis.x.normalized()
 	var eng_back := pod.global_basis.z.normalized()
-	var nozzle_pos := pod.global_position + (-pod.global_basis.z + 15.0 * pod.global_basis.x) * Pod.UNIT
+	var nozzle_world := pod.global_position + (-pod.global_basis.z + 5.0 * pod.global_basis.x) * Pod.UNIT
 	if engine != null:
 		var g := engine.global_transform
 		right_dir = g.basis.x.normalized()
 		eng_back = -g.basis.y.normalized()
-		nozzle_pos = g.origin + 0.5 * g.basis.y + 3.5 * g.basis.x
+		nozzle_world = g.origin + 0.5 * g.basis.y + 1.65 * g.basis.x
 	if float(_flame.life) > 3.0 or (_flame.vel as Vector3).length_squared() <= 1e-8:
-		_flame.pos = nozzle_pos
+		_flame.pos = nozzle_world
 		_flame.vel = 10.0 * right_dir
 	var slip_dir := (-pod_world_vel / air_speed) if air_speed > 1.0 else eng_back
 	var firing := float(_flame.life) > 3.0 and near_cam
-	var actual_vel := Vector3.ZERO
-	if _flame_has_prev and dt > 1e-4:
-		var delta_v := (nozzle_pos - _flame_prev_pos) / dt
-		if delta_v.length() <= 80.0:
-			actual_vel = delta_v
-	_flame_prev_pos = nozzle_pos
-	_flame_has_prev = true
-	var moving_world := actual_vel.length_squared() > 4.0
-	var eff_wind_t := clampf(maxf(air_speed, actual_vel.length()) / 28.0, 0.0, 1.0)
-	var launch_vel := right_dir * 26.0 + Vector3.UP * 0.9 + actual_vel * 0.90
-	var wind_target := Vector3.ZERO if moving_world else slip_dir * lerpf(0.0, 22.0, wind_t)
-	_flame_sim.step_plume(dt, nozzle_pos, launch_vel, wind_target, 3.8, 3.2, 0.95, 0.24, 1.25, firing, _rng)
-	_upload_fire_vol(_flame_sim, _flame_box, _flame_mat, near_cam and _flame_sim.count >= 2 and _flame_sim.intensity > 0.02, eff_wind_t,
-			Vector3.RIGHT, Vector3.UP, Vector2.ONE, 1.0, 1.0, 34, 0.88, 1.05)
-	if firing and _flame_light:
-		_flame_light.global_position = nozzle_pos + right_dir * 2.2
-		_flame_light.light_energy = 2.6 + _rng.randf_range(0.0, 1.2)
-		_flame_light.visible = true
-	elif _flame_light:
-		_flame_light.visible = false
+	if mnt != null:
+		var mnt_inv := mnt.global_transform.affine_inverse()
+		var mnt_inv_b := mnt.global_basis.orthonormalized().inverse()
+		var local_nozzle := mnt_inv * nozzle_world
+		var local_right := (mnt_inv_b * right_dir).normalized()
+		var local_up := (mnt_inv_b * Vector3.UP).normalized()
+		var local_slip := (mnt_inv_b * slip_dir).normalized()
+		var launch_vel := local_right * 24.0 + local_up * 0.35
+		var wind_target := local_slip * lerpf(2.0, 26.0, wind_t) + local_up * 1.6
+		_flame_sim.step_plume(dt, local_nozzle, launch_vel, wind_target, 1.8, 8.4, 2.35, 0.13, 1.85, firing,
+				_rng, Vector3.ZERO, 0.0, 0.0, 2.10, local_up, 1.08)
+		_upload_fire_vol(_flame_sim, _flame_box, _flame_mat, near_cam and _flame_sim.count >= 2 and _flame_sim.intensity > 0.02,
+				wind_t, local_slip, local_up, Vector2.ONE, 1.0, 1.0, 34, 0.92, 1.15, 0.0, true, 1.85, local_up)
+		if firing and _flame_light:
+			_flame_light.position = local_nozzle + local_right * 2.2
+			_flame_light.light_energy = 2.8 + 0.35 * sin(_t * 28.0) + _rng.randf_range(0.0, 0.25)
+			_flame_light.visible = true
+		elif _flame_light:
+			_flame_light.visible = false
+	else:
+		var launch_vel := right_dir * 24.0 + Vector3.UP * 0.35
+		var wind_target := slip_dir * lerpf(2.0, 26.0, wind_t) + Vector3.UP * 1.6
+		_flame_sim.step_plume(dt, nozzle_world, launch_vel, wind_target, 1.8, 8.4, 2.35, 0.13, 1.85, firing,
+				_rng, Vector3.ZERO, 0.0, 0.0, 2.10, Vector3.UP, 1.08)
+		_upload_fire_vol(_flame_sim, _flame_box, _flame_mat, near_cam and _flame_sim.count >= 2 and _flame_sim.intensity > 0.02,
+				wind_t, slip_dir, Vector3.UP, Vector2.ONE, 1.0, 1.0, 34, 0.92, 1.15, 0.0, false, 1.85, Vector3.UP)
+		if firing and _flame_light:
+			_flame_light.global_position = nozzle_world + right_dir * 2.2
+			_flame_light.light_energy = 2.8 + 0.35 * sin(_t * 28.0) + _rng.randf_range(0.0, 0.25)
+			_flame_light.visible = true
+		elif _flame_light:
+			_flame_light.visible = false
 
 
 # Crash flames, type-3 Smoks (Spawn case 2/3): like the engine fire, but width s→5s, length
@@ -2849,8 +3224,10 @@ func _update_debris(pod: Pod) -> void:
 		for i in _turners.size():
 			_spawn_debris(i, pod)
 	_debris_was_dead = pod.dead
-	_step_debris_burners(_debris_burners, get_physics_process_delta_time() if Engine.is_in_physics_frame() else get_process_delta_time())
-	_step_debris_burners(_hardcore_burners, get_physics_process_delta_time() if Engine.is_in_physics_frame() else get_process_delta_time())
+	var dt := get_physics_process_delta_time() if Engine.is_in_physics_frame() else get_process_delta_time()
+	_step_debris_pieces(dt)
+	_step_debris_burners(_debris_burners, dt)
+	_step_debris_burners(_hardcore_burners, dt)
 
 
 ## Keeps the hull's actual triangles and textures, split into at most six pieces per part.
@@ -2863,6 +3240,7 @@ func _spawn_debris(index: int, pod: Pod) -> void:
 	var world := get_tree().current_scene as Node3D
 	if world == null:
 		return
+	set_cockpit_ego_hidden(false)
 	var mask := pod.track.collision_mask_for(pod.collision_toggles) if pod.track else 1
 	var debris_vel := _last_live_vel if _last_live_vel.length_squared() > 0.25 else (pod.velocity_dir * Pod.UNIT)
 	if debris_vel.length() > 26.0:
@@ -2873,6 +3251,10 @@ func _spawn_debris(index: int, pod: Pod) -> void:
 		var sb := (b.get_child(0) as MeshInstance3D).get_aabb().size.length_squared()
 		return sa > sb)
 	var hardcore := pod.no_respawn
+	if not hardcore and _debris_bodies.size() > 18:
+		for prev_e: Dictionary in _debris_entries:
+			if not bool(prev_e.permanent):
+				prev_e.age = maxf(float(prev_e.age), DEBRIS.LIFE - DEBRIS.FADE_DURATION)
 	var active_global := get_tree().get_nodes_in_group("burning_debris").size()
 	var fire_budget := maxi(0, mini(2, 12 - active_global))
 	for pi in parts.size():
@@ -2882,9 +3264,15 @@ func _spawn_debris(index: int, pod: Pod) -> void:
 			_hardcore_bodies.append(body)
 		else:
 			_debris_bodies.append(body)
+		_debris_entries.append({
+			body = body,
+			age = 0.0,
+			life = DEBRIS.LIFE,
+			permanent = hardcore,
+			settled = false,
+			blend_swapped = false,
+		})
 		world.call_deferred("add_child", body)
-		if not hardcore:
-			get_tree().create_timer(DEBRIS.LIFE).timeout.connect(body.queue_free)
 		if pi < fire_budget:
 			_attach_debris_fire(world, body, hardcore, pi == 0)
 	source.visible = false
@@ -2892,6 +3280,58 @@ func _spawn_debris(index: int, pod: Pod) -> void:
 	for i in _exhausts.size():
 		if _ex_turner[i] == index:
 			_exhausts[i].visible = false
+
+
+static func _set_debris_opacity(body: RigidBody3D, op: float, swap_blend: bool) -> void:
+	if body.get_child_count() == 0:
+		return
+	var vis := body.get_child(0) as MeshInstance3D
+	if vis == null or vis.mesh == null:
+		return
+	for s in vis.mesh.get_surface_count():
+		var mat := vis.mesh.surface_get_material(s) as ShaderMaterial
+		if mat == null:
+			continue
+		if swap_blend:
+			var mat_lit := bool(mat.get_shader_parameter("lit"))
+			var blend_sh := OrigModel._shader(true, true, false, mat_lit, 0, false, false, 0, false)
+			if mat.shader != blend_sh:
+				mat.shader = blend_sh
+		mat.set_shader_parameter("opacity", op)
+
+
+func _step_debris_pieces(dt: float) -> void:
+	var step_dt := maxf(dt, 0.001)
+	var fade_start := DEBRIS.LIFE - DEBRIS.FADE_DURATION
+	for k in range(_debris_entries.size() - 1, -1, -1):
+		var entry: Dictionary = _debris_entries[k]
+		var body_v: Variant = entry.body
+		if not is_instance_valid(body_v):
+			_debris_entries.remove_at(k)
+			continue
+		var body := body_v as RigidBody3D
+		if not body.is_inside_tree():
+			continue
+		var age := float(entry.age) + step_dt
+		entry.age = age
+		if not bool(entry.settled):
+			if (age > 2.5 and body.linear_velocity.length_squared() < 0.09 and body.angular_velocity.length_squared() < 0.09) \
+					or age > DEBRIS.SETTLE_TIME:
+				entry.settled = true
+				body.freeze = true
+				body.collision_mask = 0
+				body.collision_layer = 0
+		if bool(entry.permanent):
+			continue
+		if age >= float(entry.life):
+			body.collision_mask = 0
+			body.queue_free()
+			_debris_bodies.erase(body)
+			_debris_entries.remove_at(k)
+		elif age > fade_start:
+			var op := clampf(1.0 - (age - fade_start) / DEBRIS.FADE_DURATION, 0.0, 1.0)
+			_set_debris_opacity(body, op, not bool(entry.blend_swapped))
+			entry.blend_swapped = true
 
 
 func _attach_debris_fire(world: Node3D, body: RigidBody3D, hardcore: bool, add_light: bool) -> void:
@@ -2950,13 +3390,13 @@ func _step_debris_burners(list: Array, dt: float) -> void:
 		r.age = float(r.age) + step_dt
 		var age: float = float(r.age)
 		var hardcore: bool = bool(r.hardcore)
-		if hardcore and not bool(r.settled):
+		if not bool(r.settled):
 			if (age > 4.0 and body.linear_velocity.length_squared() < 0.04 and body.angular_velocity.length_squared() < 0.04) or age > 10.0:
 				r.settled = true
 				body.freeze = true
 				body.collision_mask = 0
 				body.collision_layer = 0
-		var max_smoke_t := 28.0 if hardcore else (DEBRIS.LIFE + 0.5)
+		var max_smoke_t := 28.0 if hardcore else (DEBRIS.LIFE - DEBRIS.FADE_DURATION)
 		if age >= max_smoke_t or bool(r.done):
 			if is_instance_valid(box): box.queue_free()
 			if is_instance_valid(light): light.queue_free()
@@ -2965,13 +3405,14 @@ func _step_debris_burners(list: Array, dt: float) -> void:
 		var near_cam := cam == null or cam.global_position.distance_squared_to(body.global_position) <= 165.0 * 165.0
 		var burn_f := 1.0
 		var smoke_f := 1.0
-		if hardcore:
-			if age > 12.0:
-				burn_f = 0.0
-			elif age > 8.5:
-				burn_f = clampf(1.0 - (age - 8.5) / 3.5, 0.0, 1.0)
-			if age > 22.0:
-				smoke_f = clampf(1.0 - (age - 22.0) / 6.0, 0.0, 1.0)
+		if age > 12.0:
+			burn_f = 0.0
+		elif age > 8.5:
+			burn_f = clampf(1.0 - (age - 8.5) / 3.5, 0.0, 1.0)
+		var smoke_fade_at := 22.0 if hardcore else 20.0
+		var smoke_fade_len := maxf(max_smoke_t - smoke_fade_at, 1.0)
+		if age > smoke_fade_at:
+			smoke_f = clampf(1.0 - (age - smoke_fade_at) / smoke_fade_len, 0.0, 1.0)
 		var burning := burn_f > 0.01 or smoke_f > 0.01
 		var sim: FirePlumeSim = r.sim
 		var vel := body.linear_velocity
@@ -2998,6 +3439,9 @@ func _clear_debris() -> void:
 			body.collision_mask = 0
 			body.queue_free()
 	_debris_bodies.clear()
+	for k in range(_debris_entries.size() - 1, -1, -1):
+		if not bool(_debris_entries[k].permanent):
+			_debris_entries.remove_at(k)
 	for r: Dictionary in _debris_burners:
 		if is_instance_valid(r.box): (r.box as Node).queue_free()
 		if is_instance_valid(r.light): (r.light as Node).queue_free()
@@ -3011,6 +3455,7 @@ func _exit_tree() -> void:
 			body.collision_mask = 0
 			body.queue_free()
 	_hardcore_bodies.clear()
+	_debris_entries.clear()
 	for r: Dictionary in _hardcore_burners:
 		if is_instance_valid(r.box): (r.box as Node).queue_free()
 		if is_instance_valid(r.light): (r.light as Node).queue_free()
@@ -3099,26 +3544,41 @@ func _exhaust_smoke_color(pod: Pod, side: int) -> Dictionary:
 
 func _exhaust_smoke(pod: Pod, dt: float) -> void:
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var near_cam := cam == null or cam.global_position.distance_squared_to(pod.global_position) <= 240.0 * 240.0
-	var active := not pod.locked and not pod.dead and not pod.exploding and near_cam and not _exhausts.is_empty()
+	var cam_dist := cam.global_position.distance_to(pod.global_position) if cam != null else 0.0
+	var trail_fade := clampf(1.0 - (cam_dist - 220.0) / 120.0, 0.0, 1.0)
+	var active := not pod.locked and not pod.dead and not pod.exploding and cam_dist <= 360.0 and not _exhausts.is_empty()
 	if _trails.size() != _exhausts.size():
 		_trails.clear()
+		_trail_emit_cfg.clear()
 		for _i in _exhausts.size():
 			_trails.append(ContrailTrack.new())
+			_trail_emit_cfg.append({})
+	if _trail_emit_cfg.size() != _exhausts.size():
+		_trail_emit_cfg.resize(_exhausts.size())
 	if _fire_trails.size() != 8:
 		_fire_trails.clear()
+		_fire_emit_cfg.clear()
 		for _i in 8:
 			_fire_trails.append(ContrailTrack.new())
+			_fire_emit_cfg.append({})
 	if not active:
 		for tr: ContrailTrack in _trails:
 			tr.clear()
 		for ft: ContrailTrack in _fire_trails:
 			ft.clear()
+		for i in _trail_emit_cfg.size():
+			_trail_emit_cfg[i] = {active = false}
+		for i in _fire_emit_cfg.size():
+			_fire_emit_cfg[i] = {active = false}
 		if _trail_mi != null and _trail_mi.multimesh != null:
 			_trail_mi.multimesh.visible_instance_count = 0
 		_trail_active_tris = 0
+		_trails_interp_driven = false
 		return
 	_ensure_trail_mesh()
+	_trail_mat.set_shader_parameter("dist_fade", trail_fade)
+	var interp_driven := is_inside_tree() and get_tree().physics_interpolation and pod.is_physics_processing()
+	_trails_interp_driven = interp_driven
 	var boost := pod.boosting or pod.start_boost
 	var actual_speed := pod.velocity_dir.length()
 	var spd_t := clampf(actual_speed / 250.0, 0.0, 1.0)
@@ -3128,50 +3588,93 @@ func _exhaust_smoke(pod: Pod, dt: float) -> void:
 		var side := _light_side[i]
 		var pw: float = _side_p[side]
 		var back := ex.global_basis.z.normalized()
-		tr.step(dt)
+		if not interp_driven:
+			tr.step(dt)
 		var st := _exhaust_smoke_color(pod, side)
 		var hot: float = float(st.hot)
 		if not ex.visible or (pw < 0.12 and hot < 0.08):
-			tr.has_live = false
+			_trail_emit_cfg[i] = {active = false}
+			if not interp_driven:
+				tr.has_live = false
 			continue
 		var q := _ex_q[i] if i < _ex_q.size() else 1.0
 		var rx := _ex_rx[i] if i < _ex_rx.size() else q * 0.42
 		var ry := _ex_ry[i] if i < _ex_ry.size() else q * 0.42
 		var ov := _ex_overhang[i] if i < _ex_overhang.size() else 0.0
-		var anchor := ex.global_position + back * (maxf(ov * 0.55 + 0.25, 0.42 * q) + (0.28 * q if boost else 0.0))
+		var off_anchor_z := maxf(ov * 0.55 + 0.25, 0.42 * q) + (0.28 * q if boost else 0.0)
+		var local_anchor := Vector3(0.0, 0.0, off_anchor_z)
+		var is_burning := bool(st.burning)
 		_last_smoke_col = st.col
-		tr.aspect = clampf(ry / maxf(rx, 0.05), 0.35, 2.2)
+		var aspect := clampf(ry / maxf(rx, 0.05), 0.35, 2.2)
 		var w0 := clampf(rx * 1.65, 0.20, 1.45) * lerpf(0.74, 1.16, hot)
-		var w1 := w0 * lerpf(1.45, 3.20, hot)
-		var life := lerpf(0.28, 2.25, pow(hot, 0.85))
-		var step_dist := maxf(CONTRAIL_STEP_DIST, actual_speed * Pod.UNIT * 0.012)
-		var packed_c := Color(hot, st.col.a, 0.0, 1.0)
+		var w1 := w0 * lerpf(1.45, 2.65, hot)
+		var life := lerpf(0.28, 1.15, pow(hot, 0.85))
+		var trail_a := float(st.col.a)
+		if is_burning:
+			trail_a = minf(trail_a, 0.14)
+			w0 *= 0.65
+			w1 = w0 * 1.8
+			life = minf(life, 0.45)
+		var step_dist := maxf(CONTRAIL_STEP_DIST, actual_speed * Pod.UNIT * 0.022)
+		var packed_c := Color(hot, trail_a, 0.0, 1.0)
 		var back_drift := lerpf(14.0, 4.5, spd_t) if pw >= 0.12 else lerpf(2.8, 2.0, spd_t)
 		var up_drift := hot * lerpf(3.4, 0.35, spd_t)
-		tr.push_anchor(anchor, back * back_drift + Vector3.UP * up_drift, packed_c, w0, w1, life, step_dist, CONTRAIL_STEP_TIME)
-	_step_hull_fire_smoke(pod, dt, actual_speed, spd_t)
-	var cur_frame := Engine.get_process_frames()
-	if not pod.is_physics_processing() or not Engine.is_in_physics_frame() or cur_frame != _last_trail_frame or _trail_active_tris == 0:
-		_last_trail_frame = cur_frame
-		_flush_trails()
+		var emit_vel := back * back_drift + Vector3.UP * up_drift
+		_trail_emit_cfg[i] = {
+			active = true,
+			local_anchor = local_anchor,
+			emit_vel = emit_vel,
+			col = packed_c,
+			w0 = w0,
+			w1 = w1,
+			life = life,
+			step_dist = step_dist,
+			step_time = CONTRAIL_STEP_TIME,
+			aspect = aspect,
+		}
+		if not interp_driven:
+			tr.aspect = aspect
+			tr.local_anchor = local_anchor
+			var anchor := ex.global_position + back * off_anchor_z
+			tr.push_anchor(anchor, emit_vel, packed_c, w0, w1, life, step_dist, CONTRAIL_STEP_TIME)
+	_step_hull_fire_smoke(pod, dt, actual_speed, spd_t, interp_driven)
+	if not interp_driven:
+		var cur_frame := Engine.get_process_frames()
+		if not pod.is_physics_processing() or not Engine.is_in_physics_frame() or cur_frame != _last_trail_frame or _trail_active_tris == 0:
+			_last_trail_frame = cur_frame
+			_flush_trails(1.0)
 
 
-func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: float) -> void:
+func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: float, interp_driven := false) -> void:
 	var pod_back := pod.global_basis.z.normalized()
+	var pod_world_vel := pod.velocity_dir * Pod.UNIT
+	var air_speed := pod_world_vel.length()
+	var wind_t := clampf(air_speed / 55.0, 0.0, 1.0)
 	for side in 2:
 		var mnt: Node3D = _eng_fx_mounts[side] if side < _eng_fx_mounts.size() else null
 		var mnt_on := mnt != null and mnt.visible and not pod.dead and not pod.exploding and not pod.invincible
+		var mnt_b := mnt.global_basis.orthonormalized() if mnt_on else Basis.IDENTITY
+		var mnt_inv_b := mnt_b.inverse() if mnt_on else Basis.IDENTITY
+		var local_up := (mnt_inv_b * Vector3.UP).normalized() if mnt_on else Vector3.UP
+		var local_slip := (mnt_inv_b * (-pod_world_vel / air_speed)).normalized() if (mnt_on and air_speed > 1.0) else Vector3(0.0, 0.0, 1.0)
 		var D := clampf(_hull_scales[side], 0.42, 3.20)
-		var step_dist := maxf(CONTRAIL_STEP_DIST, actual_speed * Pod.UNIT * 0.016)
+		var step_dist := maxf(CONTRAIL_STEP_DIST, actual_speed * Pod.UNIT * 0.022)
 		for slot in 4:
-			var ft: ContrailTrack = _fire_trails[side * 4 + slot]
-			ft.step(dt)
+			var cfg_idx := side * 4 + slot
+			var ft: ContrailTrack = _fire_trails[cfg_idx]
+			if not interp_driven:
+				ft.step(dt)
 			var is_active := false
 			var sim: FirePlumeSim = null
+			var base_pos := Vector3.ZERO
+			var base_nrm := Vector3.UP
 			if mnt_on:
 				if slot == 0:
 					var pspot: Dictionary = _primary_fire_spots[side]
 					is_active = not pspot.is_empty() and bool(pspot.get("active", false))
+					if is_active:
+						base_pos = pspot.get("pos", Vector3(0.0, D * 0.35, 0.0)) as Vector3
+						base_nrm = (pspot.get("nrm", Vector3.UP) as Vector3).normalized()
 					if _fire_sims.size() > side:
 						sim = _fire_sims[side]
 				else:
@@ -3179,27 +3682,50 @@ func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: floa
 					if slot - 1 < breaches.size():
 						var b: Dictionary = breaches[slot - 1]
 						is_active = bool(b.get("active", false))
+						if is_active:
+							base_pos = b.get("pos", Vector3.ZERO) as Vector3
+							base_nrm = (b.get("nrm", Vector3.UP) as Vector3).normalized()
 						sim = b.get("sim", null) as FirePlumeSim
 			if is_active and sim != null and sim.count >= 2 and sim.intensity > 0.05:
-				var tip_k := mini(3, sim.count - 1)
-				var local_anchor := sim.pos[tip_k].lerp(sim.pos[0], 0.22)
-				var world_anchor := mnt.global_transform * local_anchor
-				var w0 := clampf(maxf(D * (0.58 if slot == 0 else 0.48), 0.36 if slot == 0 else 0.32), 0.30, 0.92)
-				var w1 := w0 * lerpf(3.4, 5.8, spd_t)
-				var life := lerpf(2.2, 4.4, spd_t)
-				var packed_c := Color(0.98, 0.94 if slot == 0 else 0.86, 0.0, 1.0)
-				var emit_vel := pod_back * lerpf(1.2, 4.2, spd_t) + Vector3.UP * lerpf(3.4, 0.55, spd_t)
-				ft.aspect = 1.0
-				ft.push_anchor(world_anchor, emit_vel, packed_c, w0, w1, life, step_dist, 0.024)
+				var fire_r0 := clampf(D * (0.20 if slot == 0 else 0.16), 0.10 if slot == 0 else 0.08, 0.52 if slot == 0 else 0.42)
+				var local_anchor := base_pos \
+						+ base_nrm * (fire_r0 * 1.15) \
+						+ local_slip * clampf(fire_r0 * 1.15, 0.10, 0.36) \
+						+ local_up * lerpf(clampf(fire_r0 * 1.05, 0.10, 0.38), clampf(fire_r0 * 0.20, 0.02, 0.10), wind_t)
+				var w0 := clampf(fire_r0 * (2.55 if slot == 0 else 2.35), 0.38 if slot == 0 else 0.34, 0.76 if slot == 0 else 0.66)
+				var w1 := w0 * lerpf(2.2, 3.0, spd_t)
+				var life := lerpf(0.95, 1.42, spd_t)
+				var packed_c := Color(0.98, 0.94 if slot == 0 else 0.90, 0.0, 1.0)
+				var world_nrm := (mnt_b * base_nrm).normalized()
+				var emit_vel := pod_back * lerpf(1.2, 4.2, spd_t) + Vector3.UP * lerpf(3.4, 0.55, spd_t) + world_nrm * lerpf(1.2, 0.35, spd_t)
+				_fire_emit_cfg[cfg_idx] = {
+					active = true,
+					local_anchor = local_anchor,
+					emit_vel = emit_vel,
+					col = packed_c,
+					w0 = w0,
+					w1 = w1,
+					life = life,
+					step_dist = step_dist,
+					step_time = 0.024,
+				}
+				if not interp_driven:
+					ft.aspect = 1.0
+					ft.local_anchor = local_anchor
+					var world_anchor := mnt.global_transform * local_anchor
+					ft.push_anchor(world_anchor, emit_vel, packed_c, w0, w1, life, step_dist, 0.024)
 			else:
-				ft.has_live = false
+				_fire_emit_cfg[cfg_idx] = {active = false}
+				if not interp_driven:
+					ft.has_live = false
 
 
-func _append_trail_track(tr: ContrailTrack, fallback_back: Vector3, segs: int) -> int:
+func _append_trail_track(tr: ContrailTrack, fallback_back: Vector3, segs: int, interp_frac := 1.0) -> int:
 	var n := tr.count + (1 if tr.has_live else 0)
 	if n < 2:
 		return segs
 	var k_out := 0
+	var use_lerp := interp_frac < 0.9999
 	if tr.has_live:
 		_tmp_pts[0] = tr.live_pos
 		_tmp_col[0] = tr.live_col
@@ -3209,10 +3735,8 @@ func _append_trail_track(tr: ContrailTrack, fallback_back: Vector3, segs: int) -
 		k_out = 1
 	for m in range(tr.count - 1, -1, -1):
 		var idx := (tr.start + m) % CONTRAIL_MAX_PTS
-		var frac := float(k_out) / float(n - 1)
-		var age_t := clampf(tr.age[idx] / maxf(tr.dur[idx], 0.01), 0.0, 1.0)
-		var v := maxf(frac, age_t)
-		_tmp_pts[k_out] = tr.pos[idx]
+		var v := clampf(tr.age[idx] / maxf(tr.dur[idx], 0.01), 0.0, 1.0)
+		_tmp_pts[k_out] = tr.prev_pos[idx].lerp(tr.pos[idx], interp_frac) if use_lerp else tr.pos[idx]
 		_tmp_col[k_out] = tr.col[idx]
 		_tmp_v[k_out] = v
 		_tmp_hw[k_out] = lerpf(tr.w0[idx], tr.w1[idx], v) * 0.5
@@ -3269,7 +3793,7 @@ func _append_trail_track(tr: ContrailTrack, fallback_back: Vector3, segs: int) -
 	return segs
 
 
-func _flush_trails() -> void:
+func _flush_trails(interp_frac := 1.0) -> void:
 	if _trail_mi == null or _trail_mi.multimesh == null:
 		return
 	var mm := _trail_mi.multimesh
@@ -3278,12 +3802,12 @@ func _flush_trails() -> void:
 		if segs >= _trail_max_segs:
 			break
 		var fallback_back := _exhausts[i].global_basis.z.normalized() if i < _exhausts.size() else Vector3.BACK
-		segs = _append_trail_track(_trails[i], fallback_back, segs)
+		segs = _append_trail_track(_trails[i], fallback_back, segs, interp_frac)
 	var hull_back := _lean.global_basis.z.normalized()
 	for ft: ContrailTrack in _fire_trails:
 		if segs >= _trail_max_segs:
 			break
-		segs = _append_trail_track(ft, hull_back, segs)
+		segs = _append_trail_track(ft, hull_back, segs, interp_frac)
 	if segs > 0:
 		mm.buffer = _trail_buf
 	mm.visible_instance_count = segs
@@ -3454,17 +3978,22 @@ func _update_explosions(dt: float) -> void:
 			light.visible = light.light_energy > 0.05
 
 
-# Cockpit camera eye under the cockpit turner, so it swings with the animated cockpit. The
-# original has no cockpit camera; the eye sits on the pilot's head.
+# Cockpit camera eye under the cockpit turner, on top of the pilot's head for every pod.
+# Pilot geometry and any cockpit parts protruding above Anakin-height are split cleanly
+# along a segment edge so cockpit ego mode hides only the obstructing upper shell.
 func _add_eye(cockpit: Node3D, puppet: int) -> void:
 	var b := _box(cockpit, _lean)
-	# the pilot figure: the cockpit surfaces textured like the pilot's own model (pod_data 'puppet')
+	# the pilot figure: textures from the pilot's own puppet model (pod_data 'puppet') or part59
 	var skin := []
+	var skin_ids := {}
 	if FileAccess.file_exists("res://data/models/%d.json" % puppet):
 		var info = JSON.parse_string(FileAccess.get_file_as_string("res://data/models/%d.json" % puppet))
 		for mi: Dictionary in info.materials:
-			if int(mi.get("tex", -1)) >= 0 and OrigModel._textures.has(int(mi.tex)):
-				skin.append(OrigModel._textures[int(mi.tex)])
+			var tid := int(mi.get("tex", -1))
+			if tid >= 0:
+				skin_ids[tid] = true
+				if OrigModel._textures.has(tid):
+					skin.append(OrigModel._textures[tid])
 	var head := Vector3(b.get_center().x, b.end.y, b.get_center().z)
 	var tops := [-INF, -INF]                 # pilot, centre strip (no pilot found)
 	var heads := [head, head]
@@ -3473,23 +4002,281 @@ func _add_eye(cockpit: Node3D, puppet: int) -> void:
 		if mi.mesh == null or not _shown(mi, _lean):
 			continue
 		var xf := _rel(mi, _lean)
+		var is_p59 := _has_ancestor_named(mi, cockpit, "part59")
 		for si in mi.mesh.get_surface_count():
 			var mat := mi.mesh.surface_get_material(si) as ShaderMaterial
-			var k := 0 if mat and mat.get_shader_parameter("tex") in skin else 1
+			var tid := int(mat.get_meta("tex_id", -1)) if mat != null else -1
+			var is_pilot: bool = is_p59 or (tid >= 0 and skin_ids.has(tid)) or (mat != null and mat.get_shader_parameter("tex") in skin)
+			var k := 0 if is_pilot else 1
 			for v: Vector3 in mi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]:
 				var p := xf * v
 				if p.y > tops[k] and (k == 0 or absf(p.x - b.get_center().x) < EYE_STRIP * b.size.x):
 					tops[k] = p.y
 					heads[k] = p
 	head = heads[0] if tops[0] > -INF else heads[1]
+	# Underslung cockpits (e.g. Clegg Holdfast) hang the pilot below the entire painted fuselage;
+	# seating the ego eye above the hull keeps the nose boom, canards, and cabin roof visible.
+	var fwd_hull_total := 0
+	var fwd_hull_above := 0
+	if tops[0] > -INF and tops[1] > head.y + 1.0 * Pod.UNIT:
+		for mi: MeshInstance3D in all:
+			if mi.mesh == null or not _shown(mi, _lean):
+				continue
+			var xf := _rel(mi, _lean)
+			var is_p59 := _has_ancestor_named(mi, cockpit, "part59")
+			for si in mi.mesh.get_surface_count():
+				var mat := mi.mesh.surface_get_material(si) as ShaderMaterial
+				var tid := int(mat.get_meta("tex_id", -1)) if mat != null else -1
+				var is_pilot: bool = is_p59 or (tid >= 0 and skin_ids.has(tid)) or (mat != null and mat.get_shader_parameter("tex") in skin)
+				if is_pilot:
+					continue
+				for v: Vector3 in mi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]:
+					var p := xf * v
+					if p.z < head.z - 0.1 * Pod.UNIT:
+						fwd_hull_total += 1
+						if p.y > head.y + 0.1 * Pod.UNIT:
+							fwd_hull_above += 1
+	var underslung := fwd_hull_total > 0 and float(fwd_hull_above) / float(fwd_hull_total) > 0.65
 	eye = Node3D.new()
 	_turners[2].add_child(eye)
-	# axes of the pod, not of the model node
-	var z := b.position.z if _pilot in EYE_FRONT else head.z
-	if _pilot in EYE_AHEAD:
-		z = (head.z + b.position.z) * 0.5
-	eye.transform = _parent_xf[2].affine_inverse() * Transform3D(Basis.IDENTITY,
-			Vector3(head.x, head.y + EYE_HEAD * Pod.UNIT, z))
+	if underslung:
+		rest_eye_local = Vector3(b.get_center().x, tops[1] + 0.35 * Pod.UNIT, head.z + 0.40 * Pod.UNIT)
+	else:
+		rest_eye_local = Vector3(head.x, head.y + EYE_HEAD * Pod.UNIT, head.z)
+	eye.transform = _parent_xf[2].affine_inverse() * Transform3D(Basis.IDENTITY, rest_eye_local)
+	_prepare_cockpit_ego_clip(cockpit, skin, skin_ids, rest_eye_local)
+
+
+static func _has_ancestor_named(node: Node, stop_at: Node, target_name: String) -> bool:
+	var cur: Node = node
+	while cur != null:
+		if cur.name == target_name:
+			return true
+		if cur == stop_at:
+			break
+		cur = cur.get_parent()
+	return false
+
+
+static func _interp_attr(a: Variant, b: Variant, t: float, is_normal := false) -> Variant:
+	if a is Vector3:
+		var v: Vector3 = (a as Vector3).lerp(b as Vector3, t)
+		return v.normalized() if is_normal and v.length_squared() > 1e-8 else v
+	if a is Vector2:
+		return (a as Vector2).lerp(b as Vector2, t)
+	if a is Color:
+		return (a as Color).lerp(b as Color, t)
+	return a
+
+
+static func _append_tri_to_buf(buf: Dictionary, verts: Array, norms: Array, cols: Array, uvs: Array, uv2s: Array,
+		has_n: bool, has_c: bool, has_uv: bool, has_uv2: bool, idx_a: int, idx_b: int, idx_c: int) -> void:
+	var p: PackedVector3Array = buf.pos
+	p.append(verts[idx_a]); p.append(verts[idx_b]); p.append(verts[idx_c])
+	if has_n:
+		var n: PackedVector3Array = buf.nrm
+		n.append(norms[idx_a]); n.append(norms[idx_b]); n.append(norms[idx_c])
+	if has_c:
+		var c: PackedColorArray = buf.col
+		c.append(cols[idx_a]); c.append(cols[idx_b]); c.append(cols[idx_c])
+	if has_uv:
+		var u: PackedVector2Array = buf.uv
+		u.append(uvs[idx_a]); u.append(uvs[idx_b]); u.append(uvs[idx_c])
+	if has_uv2:
+		var u2: PackedVector2Array = buf.uv2
+		u2.append(uv2s[idx_a]); u2.append(uv2s[idx_b]); u2.append(uv2s[idx_c])
+
+
+static func _build_buf_dict(has_n: bool, has_c: bool, has_uv: bool, has_uv2: bool) -> Dictionary:
+	return {
+		pos = PackedVector3Array(),
+		nrm = PackedVector3Array() if has_n else null,
+		col = PackedColorArray() if has_c else null,
+		uv = PackedVector2Array() if has_uv else null,
+		uv2 = PackedVector2Array() if has_uv2 else null,
+	}
+
+
+static func _commit_buf_surface(mesh: ArrayMesh, buf: Dictionary, mat: Material) -> void:
+	var pos: PackedVector3Array = buf.pos
+	if pos.is_empty():
+		return
+	var arr := []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = pos
+	if buf.nrm != null:
+		arr[Mesh.ARRAY_NORMAL] = buf.nrm
+	if buf.col != null:
+		arr[Mesh.ARRAY_COLOR] = buf.col
+	if buf.uv != null:
+		arr[Mesh.ARRAY_TEX_UV] = buf.uv
+	if buf.uv2 != null:
+		arr[Mesh.ARRAY_TEX_UV2] = buf.uv2
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	if mat != null:
+		mesh.surface_set_material(mesh.get_surface_count() - 1, mat)
+
+
+func _prepare_cockpit_ego_clip(cockpit: Node3D, skin: Array, skin_ids: Dictionary, eye_lean: Vector3) -> void:
+	_ego_hidden_meshes.clear()
+	var min_clr := -0.04 * Pod.UNIT
+	var all: Array[Node] = cockpit.find_children("*", "MeshInstance3D", true, false)
+	for n: Node in all:
+		var mi := n as MeshInstance3D
+		if mi == null or mi.mesh == null or mi.name.ends_with("_EgoUpper"):
+			continue
+		var xf := _rel(mi, _lean)
+		var is_p59 := _has_ancestor_named(mi, cockpit, "part59")
+		var lower_mesh := ArrayMesh.new()
+		var upper_mesh := ArrayMesh.new()
+		var changed := false
+		for s in mi.mesh.get_surface_count():
+			var mat := mi.mesh.surface_get_material(s)
+			if mi.mesh.surface_get_primitive_type(s) != Mesh.PRIMITIVE_TRIANGLES:
+				var raw := mi.mesh.surface_get_arrays(s)
+				lower_mesh.add_surface_from_arrays(mi.mesh.surface_get_primitive_type(s), raw)
+				if mat != null:
+					lower_mesh.surface_set_material(lower_mesh.get_surface_count() - 1, mat)
+				continue
+			var tid := int(mat.get_meta("tex_id", -1)) if mat != null else -1
+			var is_pilot: bool = is_p59 or (tid >= 0 and skin_ids.has(tid)) \
+					or (mat is ShaderMaterial and (mat as ShaderMaterial).get_shader_parameter("tex") in skin)
+			var a := mi.mesh.surface_get_arrays(s)
+			var pts: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
+			if pts.is_empty():
+				continue
+			if is_pilot:
+				changed = true
+				upper_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+				if mat != null:
+					upper_mesh.surface_set_material(upper_mesh.get_surface_count() - 1, mat)
+				continue
+			var above_cnt := 0
+			var below_cnt := 0
+			var dists := PackedFloat32Array()
+			dists.resize(pts.size())
+			for vi in pts.size():
+				var p := xf * pts[vi]
+				var dxz := Vector2(p.x - eye_lean.x, p.z - eye_lean.z).length()
+				var y_lim := eye_lean.y + minf(min_clr, EGO_CLIP_SLOPE * dxz)
+				var d := p.y - y_lim
+				dists[vi] = d
+				if d > 1e-4:
+					above_cnt += 1
+				elif d < -1e-4:
+					below_cnt += 1
+			if above_cnt == 0:
+				lower_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+				if mat != null:
+					lower_mesh.surface_set_material(lower_mesh.get_surface_count() - 1, mat)
+				continue
+			if below_cnt == 0:
+				changed = true
+				upper_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a)
+				if mat != null:
+					upper_mesh.surface_set_material(upper_mesh.get_surface_count() - 1, mat)
+				continue
+			# Surface crosses the Anakin-height boundary: split triangles along d = 0 for a clean edge.
+			changed = true
+			var has_n: bool = a[Mesh.ARRAY_NORMAL] != null and not (a[Mesh.ARRAY_NORMAL] as PackedVector3Array).is_empty()
+			var has_c: bool = a[Mesh.ARRAY_COLOR] != null and not (a[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty()
+			var has_uv: bool = a[Mesh.ARRAY_TEX_UV] != null and not (a[Mesh.ARRAY_TEX_UV] as PackedVector2Array).is_empty()
+			var has_uv2: bool = a[Mesh.ARRAY_TEX_UV2] != null and not (a[Mesh.ARRAY_TEX_UV2] as PackedVector2Array).is_empty()
+			var norms: PackedVector3Array = a[Mesh.ARRAY_NORMAL] if has_n else PackedVector3Array()
+			var cols: PackedColorArray = a[Mesh.ARRAY_COLOR] if has_c else PackedColorArray()
+			var uvs: PackedVector2Array = a[Mesh.ARRAY_TEX_UV] if has_uv else PackedVector2Array()
+			var uv2s: PackedVector2Array = a[Mesh.ARRAY_TEX_UV2] if has_uv2 else PackedVector2Array()
+			var idxs := PackedInt32Array()
+			if a[Mesh.ARRAY_INDEX] != null and not (a[Mesh.ARRAY_INDEX] as PackedInt32Array).is_empty():
+				idxs = a[Mesh.ARRAY_INDEX]
+			else:
+				idxs.resize(pts.size())
+				for vi in pts.size():
+					idxs[vi] = vi
+			var lo_buf := _build_buf_dict(has_n, has_c, has_uv, has_uv2)
+			var hi_buf := _build_buf_dict(has_n, has_c, has_uv, has_uv2)
+			for t in range(0, idxs.size() - 2, 3):
+				var i0 := idxs[t]
+				var i1 := idxs[t + 1]
+				var i2 := idxs[t + 2]
+				var d0 := dists[i0]
+				var d1 := dists[i1]
+				var d2 := dists[i2]
+				var a0 := d0 > 1e-4
+				var a1 := d1 > 1e-4
+				var a2 := d2 > 1e-4
+				if not a0 and not a1 and not a2:
+					_append_tri_to_buf(lo_buf, Array(pts), Array(norms), Array(cols), Array(uvs), Array(uv2s),
+							has_n, has_c, has_uv, has_uv2, i0, i1, i2)
+					continue
+				if a0 and a1 and a2:
+					_append_tri_to_buf(hi_buf, Array(pts), Array(norms), Array(cols), Array(uvs), Array(uv2s),
+							has_n, has_c, has_uv, has_uv2, i0, i1, i2)
+					continue
+				# Cyclically order so either 1 vertex is above (split into 1 upper, 2 lower) or 2 above.
+				var tri_i := [i0, i1, i2]
+				var tri_d := [d0, d1, d2]
+				var tri_a := [a0, a1, a2]
+				var acnt := int(a0) + int(a1) + int(a2)
+				var lone_above := acnt == 1
+				var rot := 0
+				for k in 3:
+					if (lone_above and tri_a[k]) or (not lone_above and not tri_a[k]):
+						rot = k
+						break
+				var ia: int = tri_i[rot]
+				var ib: int = tri_i[(rot + 1) % 3]
+				var ic: int = tri_i[(rot + 2) % 3]
+				var da: float = tri_d[rot]
+				var db: float = tri_d[(rot + 1) % 3]
+				var dc: float = tri_d[(rot + 2) % 3]
+				var tab := clampf(da / (da - db), 0.0, 1.0) if absf(da - db) > 1e-7 else 0.5
+				var tac := clampf(da / (da - dc), 0.0, 1.0) if absf(da - dc) > 1e-7 else 0.5
+				var pv := [pts[ia], pts[ib], pts[ic], pts[ia].lerp(pts[ib], tab), pts[ia].lerp(pts[ic], tac)]
+				var nv := [norms[ia], norms[ib], norms[ic], _interp_attr(norms[ia], norms[ib], tab, true), _interp_attr(norms[ia], norms[ic], tac, true)] if has_n else []
+				var cv := [cols[ia], cols[ib], cols[ic], _interp_attr(cols[ia], cols[ib], tab), _interp_attr(cols[ia], cols[ic], tac)] if has_c else []
+				var uvv := [uvs[ia], uvs[ib], uvs[ic], _interp_attr(uvs[ia], uvs[ib], tab), _interp_attr(uvs[ia], uvs[ic], tac)] if has_uv else []
+				var uv2v := [uv2s[ia], uv2s[ib], uv2s[ic], _interp_attr(uv2s[ia], uv2s[ib], tab), _interp_attr(uv2s[ia], uv2s[ic], tac)] if has_uv2 else []
+				var lone_buf := hi_buf if lone_above else lo_buf
+				var pair_buf := lo_buf if lone_above else hi_buf
+				_append_tri_to_buf(lone_buf, pv, nv, cv, uvv, uv2v, has_n, has_c, has_uv, has_uv2, 0, 3, 4)
+				_append_tri_to_buf(pair_buf, pv, nv, cv, uvv, uv2v, has_n, has_c, has_uv, has_uv2, 3, 1, 2)
+				_append_tri_to_buf(pair_buf, pv, nv, cv, uvv, uv2v, has_n, has_c, has_uv, has_uv2, 3, 2, 4)
+			_commit_buf_surface(lower_mesh, lo_buf, mat)
+			_commit_buf_surface(upper_mesh, hi_buf, mat)
+		if not changed:
+			continue
+		if lower_mesh.get_surface_count() == 0:
+			_ego_hidden_meshes.append(mi)
+		else:
+			mi.mesh = lower_mesh
+			if upper_mesh.get_surface_count() > 0:
+				var upper_mi := MeshInstance3D.new()
+				upper_mi.name = "%s_EgoUpper" % mi.name
+				upper_mi.mesh = upper_mesh
+				upper_mi.transform = mi.transform
+				upper_mi.cast_shadow = mi.cast_shadow
+				mi.get_parent().add_child(upper_mi)
+				_ego_hidden_meshes.append(upper_mi)
+
+
+func set_cockpit_ego_hidden(hide: bool) -> void:
+	if _ego_hidden_active == hide:
+		return
+	_ego_hidden_active = hide
+	var normal_shadow := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if OrigModel.shaded else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	for mi: MeshInstance3D in _ego_hidden_meshes:
+		if not is_instance_valid(mi):
+			continue
+		if hide:
+			if OrigModel.shaded:
+				mi.visible = true
+				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+			else:
+				mi.visible = false
+		else:
+			mi.visible = true
+			mi.cast_shadow = normal_shadow
 
 
 ## Debug: the cockpit's box and the eye in pod space, m.
@@ -3791,86 +4578,11 @@ func animate(pod: Pod, dt: float) -> void:
 		_place_binders(pod)
 	for light: OmniLight3D in _binder_lights:
 		light.global_position = (light.get_parent() as Node3D).global_position
-	_update_headlights(pod, dt)
 	if not _fire_eng.is_empty():
 		_flame_fire(pod, dt)
 		_crash_fire(pod, dt)
 		_scrape_sparks(pod)
 	_update_explosions(dt)
-
-
-## Invisible automatic engine-lip headlights that smoothly illuminate pitch-black caves/tunnels
-## when sunlight AND overhead track geometry confirm total occlusion (offline in open daylight).
-func _ensure_headlights() -> void:
-	if not _headlights.is_empty():
-		return
-	for side in 2:
-		var sp := SpotLight3D.new()
-		sp.name = "AutoHeadlight%d" % side
-		sp.light_color = Color(0.98, 0.96, 0.92)
-		sp.spot_range = 75.0
-		sp.spot_angle = 48.0
-		sp.spot_attenuation = 0.72
-		sp.spot_angle_attenuation = 0.70
-		sp.shadow_enabled = false
-		sp.light_energy = 0.0
-		sp.visible = false
-		var mount := Vector3(-1.35 if side == 0 else 1.35, 0.25, -3.2)
-		if side < _fire_eng.size() and is_instance_valid(_fire_eng[side]):
-			var eb := _box(_fire_eng[side], _lean)
-			if eb.size != Vector3.ZERO:
-				mount = Vector3(eb.get_center().x, eb.get_center().y + eb.size.y * 0.15, eb.position.z - 0.18)
-		sp.position = mount
-		sp.rotation_degrees = Vector3(-4.5, 0.0, 0.0)
-		_lean.add_child(sp)
-		_headlights.append(sp)
-
-
-func _update_headlights(pod: Pod, dt: float) -> void:
-	var is_local_player := (not pod.ai) or (pod.controller is PodController.Player)
-	if not is_local_player or pod.dead or pod.out or pod.exploding or pod.track == null or not is_inside_tree():
-		_headlight_target = 0.0
-		_headlight_t = maxf(_headlight_t - maxf(dt, 0.0) * 3.0, 0.0)
-		for sp: SpotLight3D in _headlights:
-			sp.visible = false
-			sp.light_energy = 0.0
-		return
-	_headlight_probe_acc += maxf(dt, 0.0)
-	if _headlight_probe_acc >= 0.08:
-		_headlight_probe_acc = 0.0
-		var sun := get_tree().current_scene.get_node_or_null("ScenerySun") as DirectionalLight3D if get_tree().current_scene else null
-		var anc: Node = get_parent()
-		while sun == null and anc != null:
-			sun = anc.get_node_or_null("ScenerySun") as DirectionalLight3D
-			anc = anc.get_parent()
-		if sun == null:
-			_headlight_target = 0.0
-		else:
-			var space := pod.get_world_3d().direct_space_state
-			var mask := pod.track.collision_mask_for(pod.collision_toggles)
-			var origin := pod.global_position + Vector3.UP * 1.4
-			var sun_dir := sun.global_basis.z.normalized()
-			_ray_q_headlight.collision_mask = mask
-			_ray_q_headlight.from = origin
-			_ray_q_headlight.to = origin + sun_dir * 120.0
-			var sun_blocked := not space.intersect_ray(_ray_q_headlight).is_empty()
-			_ray_q_headlight.to = origin + Vector3.UP * 55.0
-			var roofed := not space.intersect_ray(_ray_q_headlight).is_empty()
-			_ray_q_headlight.to = origin + (Vector3.UP * 0.65 - pod.global_basis.z * 0.75).normalized() * 48.0
-			var fwd_roofed := not space.intersect_ray(_ray_q_headlight).is_empty()
-			_headlight_target = 1.0 if ((sun_blocked and (roofed or fwd_roofed)) or (roofed and fwd_roofed)) else 0.0
-	var rate := 3.4 if _headlight_target > _headlight_t else 2.2
-	_headlight_t = move_toward(_headlight_t, _headlight_target, rate * maxf(dt, 0.0))
-	if _headlight_t <= 0.01 and _headlight_target <= 0.0:
-		for sp: SpotLight3D in _headlights:
-			sp.visible = false
-			sp.light_energy = 0.0
-		return
-	_ensure_headlights()
-	var energy := _headlight_t * 12.0
-	for sp: SpotLight3D in _headlights:
-		sp.visible = energy > 0.05
-		sp.light_energy = energy
 
 
 ## Scrape sparks, model 49 (pod parts 0x41/0x42). swrRace_SetupScrapeSpray 0x477850 lays
@@ -4048,7 +4760,7 @@ func _engines(pod: Pod, dt: float) -> void:
 		_turn(i, Vector3.BACK, tilt * 0.5)
 	# nose up: both engines tip up a further 15 deg per unit pitch, the outer one more
 	var a := -15.0 * pod.pitch if pod.pitch < 0.0 and pod.speed_value >= 100.0 else 0.0
-	_engine_pitch += (a - _engine_pitch) * 0.1
+	_engine_pitch += (a - _engine_pitch) * (1.0 - pow(0.9, dt * Pod.FRAME_RATE))
 	var tt := tilt / 45.0
 	var tri := func(x: float) -> float: return x if x >= 0.0 and x <= 1.0 else (2.0 - x if x > 1.0 and x <= 2.0 else 0.0)
 	_turn(0, Vector3.RIGHT, (1.0 + tri.call(tt) * 0.5) * _engine_pitch)
@@ -4076,7 +4788,8 @@ func _cockpit(pod: Pod, dt: float) -> void:
 		return
 	var cur := _lean.global_basis.orthonormalized()
 	_lag.append(cur)
-	if _lag.size() > 6:
+	var lag_frames := maxi(roundi(5.0 / maxf(dt * Pod.FRAME_RATE, 0.1)), 1) + 1
+	while _lag.size() > lag_frames:
 		_lag.pop_front()
 	var b := _lag[0]
 	var mix := Basis(b.x + cur.x * 0.2, b.y + cur.y * 0.2, b.z + cur.z * 0.2).orthonormalized()
@@ -4183,7 +4896,8 @@ func _spin_out(pod: Pod, side: int, dt: float) -> void:
 				reset = true
 				break
 		if reset:
-			_clear_debris()
+			# Keep non-hardcore debris burning on the track for ~30 s and fade cleanly instead of
+			# deleting it on respawn; only restore the respawned pod's own parts.
 			_spin_ramp = 0.0
 			_engine_angle = 0.0
 			_cockpit_angle = 0.0

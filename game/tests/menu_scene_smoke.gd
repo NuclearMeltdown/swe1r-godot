@@ -381,8 +381,10 @@ func _ready() -> void:
 	var old_money := GameState.truguts
 	var old_result := GameState.last_result
 	GameState.player_name = ""
-	GameState.last_result = {"ram_bonus":1500}
-	check(GameState.award_race_bonus() == 1200,"User ram bonus must respect the cap")
+	GameState.last_result = {"ram_bonus":1500,"hardcore":false}
+	check(GameState.award_race_bonus() == 0,"Non-hardcore race must not pay ram bonus")
+	GameState.last_result = {"ram_bonus":1500,"hardcore":true}
+	check(GameState.award_race_bonus() == 1200,"User ram bonus must respect the cap in hardcore")
 	GameState.award_race_bonus()
 	check(GameState.truguts == old_money+1200,"Reopening results must not pay the ram bonus twice")
 	GameState.player_name = old_name

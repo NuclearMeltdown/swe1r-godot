@@ -949,15 +949,15 @@ func _check_v4_lighting_volumetrics_and_t07() -> void:
 	ana.free()
 	await get_tree().process_frame
 
-	# 3. Sunken City T07 underwater tunnel lights & wrap interpolation reset.
+	# 3. Aquilaris Sunken City T07 relies on camera auto-exposure without injected ceiling fixtures.
 	OrigModel.shaded = true
 	OrigModel.track_shaded = true
 	var t7 := Track.new()
 	t7.planet = 2; t7.planet_track = 1
 	add_child(t7)
 	t7.load_original("res://data/tracks/07")
-	check(t7.emissive_lights.size() >= 8 and t7.get_node_or_null("TunnelLightFixtures") != null,
-			"Sunken City (T07) must inject overhead light spots & fixtures in non-glass tunnels (got %d)" % t7.emissive_lights.size())
+	check(t7.get_node_or_null("TunnelLightFixtures") == null,
+			"Sunken City (T07) must not inject artificial TunnelLightFixtures once camera auto-exposure is active")
 	t7.free()
 
 
@@ -1113,7 +1113,7 @@ func _check_v5_fixes() -> void:
 				saw_zon, saw_zoff, landed, zpod.dead, zpod.death_cause])
 	sc19.free()
 
-	# 8. Boonta Eve Classic T01 automatic headlights in covered dark cave.
+	# 8. Boonta Eve Classic T01 camera auto-exposure & zero pod headlights.
 	var sc01 := Node3D.new(); add_child(sc01)
 	Scenery.build(sc01, false, 0, 1)
 	var tr01 := Track.new(); tr01.planet = 0; tr01.planet_track = 1; sc01.add_child(tr01)
@@ -1122,36 +1122,28 @@ func _check_v5_fixes() -> void:
 	hpod.controller = PodController.Player.new(); sc01.add_child(hpod); hpod.set_physics_process(false)
 	hpod.locked = false
 	await get_tree().physics_frame
-	var sun01 := sc01.get_node("ScenerySun") as DirectionalLight3D
-	var sun_dir01 := sun01.global_basis.z.normalized()
-	var spc := hpod.get_world_3d().direct_space_state
-	var mask01 := tr01.collision_mask_for(0xFFFFFF00)
-	var cave_off := -1.0
-	var s_probe := 80.0
-	while s_probe < tr01.length:
-		var pt := tr01.curve.sample_baked(s_probe, true)
-		var orig := pt + Vector3.UP * 1.4
-		var q_s := PhysicsRayQueryParameters3D.create(orig, orig + sun_dir01 * 120.0, mask01)
-		var q_u := PhysicsRayQueryParameters3D.create(orig, orig + Vector3.UP * 55.0, mask01)
-		if not spc.intersect_ray(q_s).is_empty() and not spc.intersect_ray(q_u).is_empty():
-			cave_off = s_probe
-			break
-		s_probe += 18.0
-	check(cave_off >= 0.0, "T01 Boonta Eve Classic must locate covered dark cave")
-	if cave_off >= 0.0:
-		hpod.place_at(cave_off)
-		for _i in 12:
-			hpod._model._headlight_probe_acc = 1.0
-			hpod._model._update_headlights(hpod, 0.08)
-		check(hpod._model._headlight_t > 0.6 and hpod._model._headlights.size() == 2 and hpod._model._headlights[0].visible,
-				"Pod headlights must automatically engage inside covered T01 cave (t=%.2f)" % hpod._model._headlight_t)
-	hpod.place_at(40.0)
-	for _i in 12:
-		hpod._model._headlight_probe_acc = 1.0
-		hpod._model._update_headlights(hpod, 0.08)
-	check(hpod._model._headlight_target < 0.1,
-			"Pod headlights must turn off in sunlit open desert (target=%.2f)" % hpod._model._headlight_target)
+	var we01 := sc01.get_node_or_null("SceneryEnv") as WorldEnvironment
+	var ca01 := we01.camera_attributes as CameraAttributesPractical if we01 != null else null
+	check(ca01 != null and ca01.auto_exposure_enabled \
+			and ca01.auto_exposure_min_sensitivity < 100.0 and ca01.auto_exposure_max_sensitivity >= 130.0,
+			"Race Scenery must enable CameraAttributesPractical auto-exposure")
+	check(hpod.find_children("AutoHeadlight*", "SpotLight3D", true, false).is_empty(),
+			"Pods must not spawn AutoHeadlight SpotLight3D headlights")
 	sc01.free()
+
+	# 9. Malastare dark twilight retains lower ambient, exposure and max auto-exposure sensitivity than daylight.
+	var sc00 := Node3D.new(); add_child(sc00); Scenery.build(sc00, false, 0, 0)
+	var sc07 := Node3D.new(); add_child(sc07); Scenery.build(sc07, false, 7, 0)
+	var we00 := sc00.get_node_or_null("SceneryEnv") as WorldEnvironment
+	var we07 := sc07.get_node_or_null("SceneryEnv") as WorldEnvironment
+	var ca07 := we07.camera_attributes as CameraAttributesPractical if we07 != null else null
+	check(we00 != null and we07 != null and ca07 != null \
+			and we07.environment.ambient_light_energy < we00.environment.ambient_light_energy \
+			and we07.environment.tonemap_exposure < we00.environment.tonemap_exposure \
+			and ca07.auto_exposure_max_sensitivity <= 115.0,
+			"Malastare must stay moody and darker than Tatooine with gentler auto-exposure")
+	sc00.free()
+	sc07.free()
 
 
 func _find_spline_offset_with_reaction(tr: Track, mask: int, fallback := 120.0) -> float:
@@ -1538,21 +1530,17 @@ func _capture_v4_shots() -> void:
 	s8.free()
 	await get_tree().process_frame
 
-	# 9. Sunken City T07 dark underwater non-glass tunnel lit by injected overhead spots
+	# 9. Sunken City T07 dark underwater non-glass tunnel illuminated naturally with auto-exposure
 	var s9 := Node3D.new(); add_child(s9)
 	Scenery.build(s9, false, 2, 1)
 	var t9 := Track.new(); t9.planet = 2; t9.planet_track = 1; s9.add_child(t9)
 	t9.load_original("res://data/tracks/07")
 	Scenery.apply_quality(s9)
 	var c9 := Camera3D.new(); c9.near = 0.05; c9.far = 4000.0; s9.add_child(c9); c9.current = true
-	var fix_mmi := t9.get_node_or_null("TunnelLightFixtures") as MultiMeshInstance3D
-	if fix_mmi != null and fix_mmi.multimesh != null and fix_mmi.multimesh.instance_count > 0:
-		var ep := fix_mmi.multimesh.get_instance_transform(mini(2, fix_mmi.multimesh.instance_count - 1)).origin
-		var off := t9.curve.get_closest_offset(ep)
-		var spot_pos := t9.curve.sample_baked(off, true)
-		var f9 := t9.frame_at(maxf(0.0, off - 18.0))
-		c9.global_position = f9.origin + Vector3(0.0, 3.0, 0.0)
-		c9.look_at(spot_pos + Vector3(0.0, 3.5, 0.0))
+	var f9 := t9.frame_at(410.0)
+	var f9_ahead := t9.frame_at(430.0)
+	c9.global_position = f9.origin + Vector3(0.0, 3.0, 0.0)
+	c9.look_at(f9_ahead.origin + Vector3(0.0, 3.5, 0.0))
 	for _f in 5: await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png(vo_dir + "/09_sunken_city_tunnel_lights.png")
@@ -1680,16 +1668,13 @@ func _capture_v5_shots() -> void:
 	c2.global_position = p01.global_position + bc.z * 7.8 + Vector3(0.0, 2.2, 0.0)
 	c2.look_at(p01.global_position - bc.z * 26.0 + Vector3(0.0, 0.5, 0.0))
 	for _i in 12:
-		p01._model._headlight_probe_acc = 1.0
 		p01._model.animate(p01, 0.03)
-		p01._model._update_headlights(p01, 0.08)
-	var sp0_dbg := p01._model._headlights[0] if not p01._model._headlights.is_empty() else null
-	check(p01._model._headlight_t > 0.6 and sp0_dbg != null and sp0_dbg.visible,
-			"Shot 05 cave headlights must stay engaged (t=%.2f pos=%s fwd=%s)" % [
-				p01._model._headlight_t,
-				str(sp0_dbg.global_position if sp0_dbg != null else Vector3.ZERO),
-				str(-sp0_dbg.global_basis.z if sp0_dbg != null else Vector3.ZERO)])
-	for _f in 5: await get_tree().process_frame
+	var we2 := s2.get_node_or_null("SceneryEnv") as WorldEnvironment
+	var ca2 := we2.camera_attributes as CameraAttributesPractical if we2 != null else null
+	check(ca2 != null and ca2.auto_exposure_enabled \
+			and p01.find_children("AutoHeadlight*", "SpotLight3D", true, false).is_empty(),
+			"Shot 05 cave must use camera auto-exposure with zero AutoHeadlight nodes")
+	for _f in 12: await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png(vo_dir + "/05_boonta_cave_headlights.png")
 	s2.free()
@@ -1731,7 +1716,6 @@ func _capture_v5_shots() -> void:
 	pz.cursor = cur19; pz._reset_to_spline(0.0); pz.locked = false; pz.zon = true; pz.throttle = 1.0; pz.speed_value = 520.0
 	await get_tree().physics_frame
 	for _i in 12:
-		pz._model._headlight_probe_acc = 1.0
 		pz._model.animate(pz, 0.03)
 	var bz := pz.global_basis
 	c6.global_position = pz.global_position + bz.z * 8.0 + Vector3(0.0, 2.2, 0.0)
@@ -1911,11 +1895,21 @@ func _check_v6_exhaust_and_fire() -> void:
 		var b_em := float(cmat.get_shader_parameter("emission"))
 		var b_pw := float(cmat.get_shader_parameter("power"))
 		var b_z := (ana._model._ex_core_entries[0].core as MeshInstance3D).scale.z
-		check(b_outer.r > b_outer.b * 2.5 and b_core.r >= b_core.b * 1.5,
-				"Boost exhaust must stay warm amber with zero cyan tint (outer=%s core=%s)" % [str(b_outer), str(b_core)])
+		check(b_outer.r > b_outer.b * 2.5 and b_core.r >= b_core.b * 1.05,
+				"Boost jet exhaust must stay warm brighter amber/white-hot with zero cyan tint (outer=%s core=%s)" % [str(b_outer), str(b_core)])
 		check(b_z > norm_z * 1.35 and b_pw > pw_v and b_em > em_v,
 				"Boost exhaust must be longer and brighter/more opaque than normal throttle (z=%.2f->%.2f pw=%.2f->%.2f em=%.2f->%.2f)" % [norm_z, b_z, pw_v, b_pw, em_v, b_em])
 		ana.boosting = false
+		var gas_len_test := Pod.new(); gas_len_test.pilot = 11; gas_len_test.stats = PodStats.by_id(11); add_child(gas_len_test)
+		gas_len_test.set_physics_process(false); gas_len_test.locked = false
+		gas_len_test.throttle = 1.0; gas_len_test.boosting = false; gas_len_test.heat = 100.0
+		for _i in 8:
+			gas_len_test._model.animate(gas_len_test, 0.03)
+		var g_len := (gas_len_test._model._ex_core_entries[0].core as MeshInstance3D).scale.z if not gas_len_test._model._ex_core_entries.is_empty() else 0.0
+		var g_disc_op := float((gas_len_test._model._ex_parts[0][6][0] as ShaderMaterial).get_shader_parameter("opacity")) if (not gas_len_test._model._ex_parts.is_empty() and not (gas_len_test._model._ex_parts[0][6] as Array).is_empty()) else -1.0
+		check(g_len > norm_z * 1.35 and absf(g_disc_op) <= 0.001,
+				"Gasgano wide nozzle must scale jet length proportionally and hide 2D halo sprite (g_len=%.2f ana=%.2f disc_op=%.3f)" % [g_len, norm_z, g_disc_op])
+		gas_len_test.free()
 
 	ana.damage_left = 0.85; ana.damage_right = 0.0; ana.heat = 100.0
 	ana.throttle = 0.0
@@ -2282,16 +2276,16 @@ func _check_v8_visual_and_physics_fixes() -> void:
 		var norm_flk := float(cmat.get_shader_parameter("flicker_amount"))
 		var norm_out: Color = cmat.get_shader_parameter("outer_col")
 		var norm_len := core.scale.z
-		check(norm_flk >= 0.90 and norm_out.r > norm_out.b * 4.0 and norm_len >= 0.45 and norm_len <= 1.05,
-				"Normal full-throttle exhaust must use halved compact flickering amber noise (flk=%.2f col=%s len=%.2f)" % [
+		check(norm_flk <= 0.30 and norm_out.r > norm_out.b * 3.0 and norm_len >= 0.45 and norm_len <= 1.25,
+				"Normal full-throttle jet exhaust must use controlled amber flow noise (flk=%.2f col=%s len=%.2f)" % [
 					norm_flk, str(norm_out), norm_len])
 		ana.boosting = true
 		for _i in 10: ana._model.animate(ana, 0.03)
 		var boost_flk := float(cmat.get_shader_parameter("flicker_amount"))
 		var boost_len := core.scale.z
-		check(boost_flk <= 0.10 and boost_len > norm_len * 1.35,
-				"Boost exhaust must stay smooth/uniform amber and significantly longer than normal (flk=%.2f len=%.2f->%.2f)" % [
-					boost_flk, norm_len, boost_len])
+		check(boost_flk <= 0.10 and boost_flk < norm_flk and boost_len > norm_len * 1.35,
+				"Boost jet exhaust must stay ultra-laminar and significantly longer than normal (flk=%.2f->%.2f len=%.2f->%.2f)" % [
+					norm_flk, boost_flk, norm_len, boost_len])
 
 	# 2. Directional speed-capped movie fireball (tested on clean _explosions array BEFORE engine ignition test).
 	var ex_pod := Pod.new(); ex_pod.pilot = 0; ex_pod.stats = PodStats.by_id(0); add_child(ex_pod)
@@ -2573,8 +2567,8 @@ func _check_v9_polish() -> void:
 	var cmat := ent0.mat as ShaderMaterial
 	var norm_len := c0.scale.z
 	var sh_code := (cmat.shader as Shader).code
-	check(sh_code.contains("TIME * 54.0") and sh_code.contains("TIME * 92.0") and sh_code.contains("nr_box"),
-			"Exhaust shader must double flicker scroll speeds and evaluate 3D rounded-box SDF")
+	check(sh_code.contains("TIME * 125.0") and sh_code.contains("TIME * 165.0") and sh_code.contains("shock_diamond") and sh_code.contains("nr_box"),
+			"Jet exhaust shader must use supersonic axial flow, Mach shock diamonds, and 3D rounded-box SDF")
 
 	# Off-throttle: subtle stub tucked inside nozzle, not protruding out the rear.
 	ana.throttle = 0.0
@@ -2629,8 +2623,8 @@ func _check_v9_polish() -> void:
 	var mars_sh := ((me.mat as ShaderMaterial).shader as Shader).code
 	check(float(me.rx) <= 0.48 and float(me.ry) >= 0.07 and float(me.ry) <= 0.105 \
 			and float(me.rx) > float(me.ry) * 4.0 and (me.shape as Vector3).x >= 4.0 \
-			and mars_sh.contains("w_bp") and mars_sh.contains("bay_s") and mars_sh.contains("slot_arch"),
-			"Mars Guo 3D box nozzle must fit tightly inside rectangular aperture with 4-bay boiling warp (rx=%.3f ry=%.3f exp=%.1f)" % [
+			and mars_sh.contains("bay_s") and mars_sh.contains("slot_arch") and mars_sh.contains("shock_diamond"),
+			"Mars Guo 3D box nozzle must fit tightly inside rectangular aperture with 4-bay supersonic jet shock diamonds (rx=%.3f ry=%.3f exp=%.1f)" % [
 				float(me.rx), float(me.ry), (me.shape as Vector3).x])
 	mars.free()
 
@@ -2669,8 +2663,8 @@ func _check_v9_polish() -> void:
 	var sc_holder := Node3D.new(); add_child(sc_holder)
 	Scenery.build(sc_holder, false, 0, 0)
 	var tat_sun := sc_holder.get_node("ScenerySun") as DirectionalLight3D
-	check(Scenery.sun_positions[0].normalized().y >= 0.65 and tat_sun.light_energy >= 2.3,
-			"Tatooine sun must be high overhead and bright desert daylight (y=%.3f energy=%.2f)" % [
+	check(Scenery.sun_positions[0].normalized().y >= 0.65 and tat_sun.light_energy >= 1.65,
+			"Tatooine sun must be high overhead and bright desert daylight without washout (y=%.3f energy=%.2f)" % [
 				Scenery.sun_positions[0].normalized().y, tat_sun.light_energy])
 	sc_holder.free()
 
@@ -2728,6 +2722,165 @@ func _check_v9_polish() -> void:
 	var r_edge_320 := (float(sp54[0]) * 0.5 + 145.5) if not sp54.is_empty() else 999.0
 	check(not sp54.is_empty() and r_edge_320 < -53.4,
 			"Racer fly-in start edge must stay completely off-screen left on 16:9 (right_edge_320=%.1f)" % r_edge_320)
+
+	# 7. Hangar & Multi-engine 2D exhaust cleanup + Gasgano idle glow + half-length smooth fire smoke.
+	h.set_state(Hangar.VEHICLE, Hangar.ROOM_CANTINA)
+	h._load_pod(4)
+	var hangar_2d_vis := 0
+	for hm: OrigModel in h._pod_models:
+		for hmi: MeshInstance3D in hm.find_children("*", "MeshInstance3D", true, false):
+			if not hmi.is_visible_in_tree() or hmi.mesh == null:
+				continue
+			for si in hmi.mesh.get_surface_count():
+				var smat := hmi.mesh.surface_get_material(si) as ShaderMaterial
+				if smat != null and int(smat.get_meta("tex_id", -1)) in [116, 117]:
+					if float(smat.get_shader_parameter("opacity")) > 0.001:
+						hangar_2d_vis += 1
+	check(hangar_2d_vis == 0, "Hangar pod selection must hide all static 2D exhaust sprites on multi-engine pods (vis=%d)" % hangar_2d_vis)
+
+	for race_pid in [4, 6, 16, 23]:
+		var rp := Pod.new(); rp.pilot = race_pid; rp.stats = PodStats.by_id(race_pid); add_child(rp)
+		rp.set_physics_process(false); rp.locked = false; rp.throttle = 1.0
+		rp._model.animate(rp, 0.03)
+		var race_2d_vis := 0
+		for rmi: MeshInstance3D in rp._model.find_children("*", "MeshInstance3D", true, false):
+			if not rmi.is_visible_in_tree() or rmi.mesh == null:
+				continue
+			for si in rmi.mesh.get_surface_count():
+				var smat := rmi.mesh.surface_get_material(si) as ShaderMaterial
+				if smat != null and int(smat.get_meta("tex_id", -1)) in [116, 117]:
+					if float(smat.get_shader_parameter("opacity")) > 0.001:
+						race_2d_vis += 1
+		check(race_2d_vis == 0, "Race pilot %d must have zero visible 2D exhaust sprite leftovers (vis=%d)" % [race_pid, race_2d_vis])
+		rp.free()
+
+	var gp := Pod.new(); gp.pilot = 11; gp.stats = PodStats.by_id(11); add_child(gp)
+	gp.set_physics_process(false); gp.locked = false; gp.throttle = 0.0; gp.boosting = false; gp.heat = 100.0
+	for _i in 10: gp._model.animate(gp, 0.03)
+	var g_ent: Dictionary = gp._model._ex_core_entries[0]
+	var g_mat := g_ent.mat as ShaderMaterial
+	var g_idle_len := (g_ent.core as MeshInstance3D).scale.z
+	var g_ov := float(gp._model._ex_overhang[int(g_ent.ex_idx)])
+	var g_plug_f := float(g_mat.get_shader_parameter("plug_frac"))
+	var g_ring_in := float(g_mat.get_shader_parameter("ring_inner"))
+	check(g_idle_len > g_ov + 0.02 and g_plug_f > 0.25 and g_ring_in >= 0.50,
+			"Gasgano idle glow must clear ribbed rear plug as annular ring (idle_len=%.2f ov=%.2f plug=%.2f ring=%.2f)" % [g_idle_len, g_ov, g_plug_f, g_ring_in])
+	gp.throttle = 1.0; gp.boosting = false
+	for _i in 14: gp._model.animate(gp, 0.03)
+	var g_cruise_len := (g_ent.core as MeshInstance3D).scale.z
+	var g_cruise_pw := float(g_mat.get_shader_parameter("power"))
+	var g_cruise_em := float(g_mat.get_shader_parameter("emission"))
+	check(g_cruise_len >= 1.02 and g_cruise_len <= 1.25 and g_cruise_pw <= 0.90 and g_cruise_em <= 0.75,
+			"Gasgano cruise exhaust must be dialed back cleanly (len=%.2f pw=%.2f em=%.2f)" % [g_cruise_len, g_cruise_pw, g_cruise_em])
+	gp.boosting = true
+	for _i in 14: gp._model.animate(gp, 0.03)
+	var g_boost_len := (g_ent.core as MeshInstance3D).scale.z
+	var g_boost_em := float(g_mat.get_shader_parameter("emission"))
+	check(g_boost_len >= 1.95 and g_boost_len <= 2.45 and g_boost_len > g_cruise_len * 1.50 and g_boost_em > g_cruise_em,
+			"Gasgano boost exhaust must match refined medium jet scale (boost=%.2f cruise=%.2f em=%.2f->%.2f)" % [g_boost_len, g_cruise_len, g_cruise_em, g_boost_em])
+	gp.free()
+
+	var trail_sh := (PodModel._contrail_shader as Shader).code if PodModel._contrail_shader else ""
+	check(trail_sh.contains("dist_fade") and trail_sh.contains("widen_comp"),
+			"Volumetric contrail shader must support smooth distance fade and constant soot head density")
+
+	var boles := Pod.new(); boles.pilot = 16; boles.stats = PodStats.by_id(16); add_child(boles)
+	boles.set_physics_process(false); boles.locked = false; boles.throttle = 1.0
+	for _i in 6: boles._model.animate(boles, 0.03)
+	var s0_cnt := 0
+	var min_oz := INF
+	var max_oz := -INF
+	for be: Dictionary in boles._model._ex_core_entries:
+		if int(be.side) == 0:
+			s0_cnt += 1
+			var oz := (be.offset as Vector3).z
+			min_oz = minf(min_oz, oz)
+			max_oz = maxf(max_oz, oz)
+	check(s0_cnt == 4 and max_oz - min_oz >= 0.35,
+			"Boles Roor must shift recessed lower tailpipes rearward to align all 4 nozzles per engine (cnt=%d dz=%.2f)" % [s0_cnt, max_oz - min_oz])
+	boles.free()
+
+	# Multi-exhaust completeness across all remaining multi-nozzle / multi-engine pods.
+	for mx_spec: Array in [[23, 6, 3], [4, 4, 2], [6, 4, 2], [19, 4, 2]]:
+		var mxp := Pod.new(); mxp.pilot = int(mx_spec[0]); mxp.stats = PodStats.by_id(mxp.pilot); add_child(mxp)
+		mxp.set_physics_process(false); mxp.locked = false; mxp.throttle = 1.0
+		for _i in 6: mxp._model.animate(mxp, 0.03)
+		var tot := mxp._model._ex_core_entries.size()
+		var cnt0 := 0
+		var cnt1 := 0
+		for me_ent: Dictionary in mxp._model._ex_core_entries:
+			if int(me_ent.side) == 0: cnt0 += 1
+			elif int(me_ent.side) == 1: cnt1 += 1
+		check(tot == int(mx_spec[1]) and cnt0 == int(mx_spec[2]) and cnt1 == int(mx_spec[2]),
+				"Multi-exhaust pilot %d must activate all volumetric nozzles (tot=%d L=%d R=%d)" % [mxp.pilot, tot, cnt0, cnt1])
+		mxp.free()
+
+	# Ring-exhaust detection on center-plug pods vs open-bore pods.
+	for ring_spec: Array in [[0, true], [20, true], [11, true], [2, false], [8, false], [23, false]]:
+		var rpod := Pod.new(); rpod.pilot = int(ring_spec[0]); rpod.stats = PodStats.by_id(rpod.pilot); add_child(rpod)
+		rpod.set_physics_process(false); rpod.locked = false; rpod.throttle = 1.0
+		rpod._model.animate(rpod, 0.03)
+		var rin := float(rpod._model._ex_core_entries[0].get("ring_inner", -1.0)) if not rpod._model._ex_core_entries.is_empty() else -1.0
+		if bool(ring_spec[1]):
+			check(rin >= 0.40, "Center-plug pilot %d must detect annular ring exhaust (ring_inner=%.2f)" % [rpod.pilot, rin])
+		else:
+			check(rin >= 0.0 and rin <= 0.01, "Open-bore pilot %d must not enable ring cutout (ring_inner=%.2f)" % [rpod.pilot, rin])
+		rpod.free()
+
+	# Mars Guo burning hull fires must emit main dark smoke directly from Brandherde without center-exhaust chimney.
+	var mburn := Pod.new(); mburn.pilot = 8; mburn.stats = PodStats.by_id(8); add_child(mburn)
+	mburn.set_physics_process(false); mburn.locked = false; mburn.throttle = 1.0; mburn.status[0] = 8
+	var m_pf := -mburn.global_basis.z.normalized()
+	for _i in 35:
+		mburn.global_position += m_pf * (550.0 * Pod.UNIT * 0.03)
+		mburn.velocity_dir = m_pf * 550.0
+		mburn.speed_value = 550.0
+		mburn._model.animate(mburn, 0.03)
+	var m_mnt0: Node3D = mburn._model._eng_fx_mounts[0]
+	var m_tr0: PodModel.ContrailTrack = mburn._model._trails[0]
+	var m_fire_ok := 0
+	for k in 4:
+		var ft: PodModel.ContrailTrack = mburn._model._fire_trails[k]
+		if ft.has_live and ft.live_col.g >= 0.88:
+			var spot_local := Vector3.ZERO
+			if k == 0 and not mburn._model._primary_fire_spots[0].is_empty():
+				spot_local = mburn._model._primary_fire_spots[0].pos as Vector3
+			elif k > 0 and k - 1 < mburn._model._hull_breaches[0].size():
+				spot_local = mburn._model._hull_breaches[0][k - 1].pos as Vector3
+			var spot_w := m_mnt0.global_transform * spot_local
+			if ft.live_pos.distance_to(spot_w) < 1.8:
+				m_fire_ok += 1
+	check(m_fire_ok >= 2 and m_tr0.live_col.g <= 0.20,
+			"Mars Guo burning engine must emit soot smoke directly from hull Brandherde without center exhaust chimney (fire_ok=%d center_a=%.2f)" % [
+				m_fire_ok, m_tr0.live_col.g])
+	mburn.free()
+
+	# Sebulba flamejet must inherit engine-local interpolation and fire straight sideways before curving back.
+	var seb_v9 := Pod.new(); seb_v9.pilot = 2; seb_v9.stats = PodStats.by_id(2); add_child(seb_v9)
+	seb_v9.set_physics_process(false); seb_v9.locked = false
+	seb_v9.global_rotation = Vector3.ZERO
+	seb_v9.velocity_dir = Vector3(0.0, 0.0, -650.0)
+	seb_v9.start_flame_attack()
+	for _i in 18:
+		seb_v9.global_position += seb_v9.velocity_dir * Pod.UNIT * 0.03
+		seb_v9._model.animate(seb_v9, 0.03)
+	var sf_box: MeshInstance3D = seb_v9._model._flame_box
+	var sf_mnt: Node3D = seb_v9._model._eng_fx_mounts[1]
+	var sf_local := bool(seb_v9._model._flame_mat.get_shader_parameter("local_space"))
+	check(sf_box != null and sf_box.get_parent() == sf_mnt \
+			and sf_box.physics_interpolation_mode == Node.PHYSICS_INTERPOLATION_MODE_INHERIT and sf_local,
+			"Sebulba volumetric flamejet must ride engineFxMount[1] with inherited physics interpolation")
+	var sj := seb_v9._model.flame_jet_offsets()
+	var s_r := seb_v9.global_basis.x.normalized()
+	var s_b := seb_v9.global_basis.z.normalized()
+	var s_near_r := (sj.near_off as Vector3).dot(s_r)
+	var s_near_b := (sj.near_off as Vector3).dot(s_b)
+	var s_tail_b := (sj.tail_off as Vector3).dot(s_b)
+	check(s_near_r > 1.0 and absf(s_near_b) < 0.45 * s_near_r and s_tail_b > s_near_b + 0.6,
+			"Sebulba flamejet must launch straight sideways first before curving back (near_r=%.2f near_b=%.2f tail_b=%.2f)" % [
+				s_near_r, s_near_b, s_tail_b])
+	seb_v9.free()
+
 	h.free()
 	GameState.startup_movies_seen = saved_movies
 	GameState.pilots_unlocked = saved_pilots

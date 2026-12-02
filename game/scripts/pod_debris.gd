@@ -3,7 +3,9 @@ extends RefCounted
 ## come from the pod; this adds no replacement explosion or decorative geometry.
 
 const PIECES := 6
-const LIFE := 4.0
+const LIFE := 30.0
+const FADE_DURATION := 4.0
+const SETTLE_TIME := 4.5
 
 
 static func build(source: Node3D, velocity: Vector3, mask: int,
@@ -100,6 +102,7 @@ static func build(source: Node3D, velocity: Vector3, mask: int,
 		var visual := MeshInstance3D.new()
 		visual.mesh = mesh
 		visual.position = -centre
+		visual.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if OrigModel.shaded else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		body.add_child(visual)
 		var shape := BoxShape3D.new()
 		shape.size = box.size.max(Vector3.ONE * 0.04)

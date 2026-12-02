@@ -45,7 +45,7 @@ func _ready() -> void:
 	mp.lobby_name = "Mos Espa Turbo Cup"
 	mp.is_public = false
 	mp.code_hidden = false
-	mp.settings = {"laps": 3, "upgrade_level": 2, "bots": true, "ai_speed": 1, "hardcore": false, "mirror": false}
+	mp.settings = {"laps": 3, "upgrade_level": 2, "stats_mode": "balanced", "base_pilot": 0, "bots": true, "ai_speed": 1, "hardcore": false, "mirror": false}
 	mp.members = {
 		"host": {"id": "host", "name": "NuclearMeltdown", "ready": true, "pilot": 0, "pod_confirmed": false, "vote_track": -1, "vote_confirmed": false},
 		"p_anakin": {"id": "p_anakin", "name": "Luke", "ready": true, "pilot": 0, "pod_confirmed": true, "vote_track": 4, "vote_confirmed": true},

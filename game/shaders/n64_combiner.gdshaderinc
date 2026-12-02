@@ -4,7 +4,7 @@
 // All mixing happens on the stored (gamma) values like on the original; the result
 // is converted to linear at the end. The shader using this sets render_mode.
 
-uniform sampler2D tex : filter_nearest_mipmap_anisotropic, repeat_enable;   // crisp texels, no shimmer
+uniform sampler2D tex : filter_linear_mipmap_anisotropic, repeat_enable;   // supports pixelated, smooth & sharp modes
 uniform bool has_tex = false;
 uniform ivec2 wrap = ivec2(0);              // per axis: 0 repeat, 1 mirror, 2 clamp
 uniform vec2 tex_size = vec2(32.0);
@@ -34,6 +34,7 @@ uniform float fire_spot_intensity = 0.0;
 global uniform vec3 n64_light_dir;
 global uniform vec3 n64_light_col;
 global uniform vec3 n64_ambient;
+global uniform int n64_tex_filter;           // 0 PIXELATED, 1 SMOOTH, 2 SHARP
 
 varying vec4 shade;
 varying vec3 v_view_nrm;
@@ -88,6 +89,42 @@ float wrap_axis(float u, int mode, float size) {
 	return clamp(u, 0.5 / size, 1.0 - 0.5 / size);
 }
 
+vec2 wrap_uv(vec2 u) {
+	vec2 ts = max(tex_size, vec2(1.0));
+	return vec2(wrap_axis(u.x, wrap.x, ts.x), wrap_axis(u.y, wrap.y, ts.y));
+}
+
+vec4 sample_n64_tex(vec2 uv) {
+	vec2 ts = max(tex_size, vec2(1.0));
+	vec2 dx = dFdx(uv);
+	vec2 dy = dFdy(uv);
+	if (n64_tex_filter == 0) {
+		float foot = min(length(dx * ts), length(dy * ts));
+		vec2 suv = (floor(uv * ts) + 0.5) / ts;
+		vec4 near_s = textureGrad(tex, wrap_uv(suv), dx * 0.001, dy * 0.001);
+		vec4 lin_s = textureGrad(tex, wrap_uv(uv), dx, dy);
+		return mix(near_s, lin_s, smoothstep(0.65, 1.25, foot));
+	}
+	if (n64_tex_filter == 1) {
+		return textureGrad(tex, wrap_uv(uv), dx, dy);
+	}
+	float foot = min(length(dx * ts), length(dy * ts));
+	float detail = clamp(1.35 - foot * 0.40, 0.30, 1.0);
+	vec2 texel = 1.0 / ts;
+	vec2 step_uv = clamp(max(texel * 0.92, (abs(dx) + abs(dy)) * 0.55), texel * 0.75, texel * 2.2);
+	vec4 c = textureGrad(tex, wrap_uv(uv), dx, dy);
+	vec3 nn = textureGrad(tex, wrap_uv(uv + vec2(0.0, step_uv.y)), dx, dy).rgb;
+	vec3 ss = textureGrad(tex, wrap_uv(uv - vec2(0.0, step_uv.y)), dx, dy).rgb;
+	vec3 ee = textureGrad(tex, wrap_uv(uv + vec2(step_uv.x, 0.0)), dx, dy).rgb;
+	vec3 ww = textureGrad(tex, wrap_uv(uv - vec2(step_uv.x, 0.0)), dx, dy).rgb;
+	vec3 mn = min(c.rgb, min(min(nn, ss), min(ee, ww)));
+	vec3 mx = max(c.rgb, max(max(nn, ss), max(ee, ww)));
+	vec3 amp = clamp(sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0))), vec3(0.28), vec3(1.0));
+	vec3 cas_w = amp * (-0.215 * detail);
+	c.rgb = clamp((c.rgb + (nn + ss + ee + ww) * cas_w) / max(vec3(1.0) + 4.0 * cas_w, vec3(0.08)), mn, mx);
+	return c;
+}
+
 vec3 col_in(int i, vec4 comb, vec4 t, vec4 sh) {
 	if (i == 0) return comb.rgb;
 	if (i == 1 || i == 2) return t.rgb;
@@ -130,10 +167,7 @@ vec4 cycle(ivec4 cc, ivec4 ac, vec4 comb, vec4 t, vec4 sh) {
 void fragment() {
 	vec4 t = vec4(1.0);
 	if (has_tex) {
-		vec2 uv = UV + uv_offset;
-		// gradients of the unwrapped UV: no mip seams where repeat/mirror folds the coordinate
-		t = textureGrad(tex, vec2(wrap_axis(uv.x, wrap.x, tex_size.x), wrap_axis(uv.y, wrap.y, tex_size.y)),
-				dFdx(uv), dFdy(uv));
+		t = sample_n64_tex(UV + uv_offset);
 	}
 	vec4 c = cycle(cc_c1, cc_a1, vec4(0.0), t, shade);
 	c = cycle(cc_c2, cc_a2, c, t, shade);
@@ -169,6 +203,9 @@ void fragment() {
 		linear_col *= (1.0 - hull_scorch * 0.82);
 	}
 #ifdef N64_BLEND
+	if (opacity <= 0.001) {
+		discard;
+	}
 	ALPHA = c.a * opacity;
 #endif
 #if defined(N64_SHADED) || defined(N64_TRACK_SHADED)

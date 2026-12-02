@@ -130,7 +130,7 @@ func _ready() -> void:
 	var args: PackedStringArray = all_args if debug_enabled else PackedStringArray()
 	if args.has("--autotest"):
 		_mode = "autotest"
-		Engine.physics_ticks_per_second = 240   # dt 1/60 as in the game
+		Engine.physics_ticks_per_second = 120   # dt 1/30 as in the 30 Hz original
 		Engine.time_scale = 4.0
 	elif args.has("--shot"):
 		_mode = "shot"
@@ -350,7 +350,7 @@ func _ready() -> void:
 	add_child(hud)
 	add_child(pause_menu)
 	pause_menu.closed.connect(_on_pause_closed)
-	# The race steps at 60 Hz like the game; Godot interpolates pods, camera and track
+	# The race steps at 30 Hz like the original; Godot interpolates pods, camera and track
 	# animations between the ticks, so any frame rate runs smooth. Only the 3D world: the
 	# 2D layers on top move per frame and stay off.
 	get_tree().physics_interpolation = true
@@ -372,6 +372,11 @@ func _ready() -> void:
 		_intro = INTRO_TIME
 		hud.visible = false
 		cam.start_sweep()
+		track.set_finish_gate_color(Color(1.0, 0.08, 0.05, 1.0))
+	elif _demo:
+		track.set_finish_gate_color(Color(1.0, 0.08, 0.05, 1.0))
+	else:
+		track.set_finish_gate_color(Color(0.08, 1.0, 0.22, 0.90))
 	if _mode != "":
 		_countdown = 0.0
 		for e in entries:
@@ -420,11 +425,24 @@ func _track_skill_offset(track_no: int, raw_ai: bool) -> float:
 	return clampf(float(_ai_skill_offsets.get("%02d" % track_no, 0.0)), -0.35, 0.35)
 
 
+const DEFAULT_AI_TRACK_GRIP := {
+	"02": 2.0,
+	"10": 2.1,
+	"11": 2.4,
+	"13": 2.4,
+	"14": 2.2,
+	"19": 2.5,
+	"20": 2.2,
+}
+
+
 func _track_grip(track_no: int, raw_ai: bool) -> float:
 	if raw_ai or track_no < 0:
 		return 3.0
 	_load_ai_tuning()
-	return clampf(float(_ai_track_grip.get("%02d" % track_no, 3.0)), 0.5, 8.0)
+	var key := "%02d" % track_no
+	var fallback := float(DEFAULT_AI_TRACK_GRIP.get(key, 3.0))
+	return clampf(float(_ai_track_grip.get(key, fallback)), 0.5, 8.0)
 
 
 func _load_ai_tuning() -> void:
@@ -459,6 +477,7 @@ func _exit_tree() -> void:
 	get_tree().root.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_INHERIT
 	Sfx.racing = false
 	Sfx.set_music_fade(0)
+	Controls.stop_rumble()
 
 
 ## The race music: asked for each frame it plays at full gain, else it fades out in 0.5 s.
@@ -545,6 +564,7 @@ func _physics_process(dt: float) -> void:
 	if _countdown > 0.0:
 		_countdown -= dt
 		banner = str(ceili(_countdown)) if (_countdown > 0.0 and _countdown < 3.0) else ("" if _countdown >= 3.0 else "GO!")
+		track.set_finish_gate_color(_countdown_gate_color(_countdown))
 		for e in entries:
 			e.pod.start_window = _countdown > 0.05 and _countdown < 0.3
 			e.pod.locked = _countdown > 0.0
@@ -557,6 +577,7 @@ func _physics_process(dt: float) -> void:
 		if e.lap < laps:
 			e.lap_time += dt
 			_check_lap(e)
+	_step_active_flame_attacks()
 	if pod.out:
 		if _from_menu:
 			_finish_t -= dt
@@ -572,6 +593,7 @@ func _physics_process(dt: float) -> void:
 func _demo_step(dt: float) -> void:
 	if _countdown > 0.0:
 		_countdown -= dt
+		track.set_finish_gate_color(_countdown_gate_color(_countdown))
 		for e in entries:
 			e.pod.start_window = _countdown > 0.05 and _countdown < 0.3
 			e.pod.locked = _countdown > 0.0
@@ -585,6 +607,16 @@ func _demo_step(dt: float) -> void:
 		_finish_t -= dt
 	if _finish_t <= 0.0:
 		_next_demo()
+
+
+static func _countdown_gate_color(cd: float) -> Color:
+	if cd > 2.0:
+		return Color(1.0, 0.08, 0.05, 1.0)
+	if cd > 1.0:
+		return Color(1.0, 0.48, 0.04, 1.0)
+	if cd > 0.0:
+		return Color(1.0, 0.92, 0.08, 1.0)
+	return Color(0.08, 1.0, 0.22, 0.90)
 
 
 ## swrObjHang_F4 on 'Fini'/'Abrt' in a demo: the next of the five tracks, then back to the hangar.
@@ -761,21 +793,6 @@ func _on_network_packet(packet: Dictionary) -> void:
 				break
 		return
 	if packet_type == "flame_attack":
-		if remote_entry == null or int(packet.get("pilot", -1)) != remote_entry.pilot \
-				or GameState.base_pilot(remote_entry.pilot) != 2 \
-				or remote_entry.pod.flame_attack_cooldown > 0.0:
-			return
-		var attack_position: Variant = packet.get("position", [])
-		var attack_rotation: Variant = packet.get("rotation", [])
-		if not attack_position is Array or attack_position.size() != 3 \
-				or not attack_rotation is Array or attack_rotation.size() != 4:
-			return
-		var origin := Vector3(float(attack_position[0]), float(attack_position[1]), float(attack_position[2]))
-		var q := Quaternion(float(attack_rotation[0]), float(attack_rotation[1]),
-				float(attack_rotation[2]), float(attack_rotation[3])).normalized()
-		remote_entry.pod.global_transform = Transform3D(Basis(q), origin)
-		remote_entry.pod.start_flame_attack()
-		_resolve_flame_attack(origin, remote_entry.pod)
 		return
 	if remote_entry == null or packet_type != "race_state":
 		return
@@ -826,21 +843,31 @@ func _on_network_packet(packet: Dictionary) -> void:
 
 
 func _on_player_flame_attack() -> void:
-	var p := player.pod
-	var origin := p.flame_attack_origin()
-	_resolve_flame_attack(origin, p)
-	if GameState.online and OnlineSession.connected:
-		var q := p.global_transform.basis.get_rotation_quaternion()
-		OnlineSession.send_packet({
-			"type": "flame_attack",
-			"pilot": player.pilot,
-			"position": [origin.x, origin.y, origin.z],
-			"rotation": [q.x, q.y, q.z, q.w],
-		})
+	if GameState.online:
+		return
+	_resolve_flame_jet(player.pod)
 
 
 func _on_ai_flame_attack(p: Pod) -> void:
-	_resolve_flame_attack(p.flame_attack_origin(), p)
+	if GameState.online:
+		return
+	_resolve_flame_jet(p)
+
+
+func _step_active_flame_attacks() -> void:
+	if GameState.online:
+		return
+	for e: Entry in entries:
+		if e.pod.is_flame_attack_active():
+			_resolve_flame_jet(e.pod)
+
+
+func _resolve_flame_jet(attacker: Pod) -> void:
+	if GameState.online:
+		return
+	var pts := attacker.flame_jet_points()
+	for e: Entry in entries:
+		e.pod.apply_flame_jet_contact(pts, attacker)
 
 
 func _on_player_taunt_voice(sound_slot: int) -> void:
@@ -854,6 +881,8 @@ func _on_player_taunt_voice(sound_slot: int) -> void:
 
 
 func _resolve_flame_attack(origin: Vector3, attacker: Pod) -> void:
+	if GameState.online:
+		return
 	for e: Entry in entries:
 		e.pod.apply_flame_attack(origin, attacker)
 
@@ -897,20 +926,37 @@ func _return_to_menu() -> void:
 				best = e.best, player = e == player, out = e.pod.out,
 				player_name = String(GameState.online_player_names.get(e.owner, ""))})
 	GameState.last_result = {laps = laps, damage = pod.total_damage, scores = scores,
-			ram_bonus = player.ram_bonus, online = GameState.online}
+			ram_bonus = player.ram_bonus, online = GameState.online, hardcore = GameState.hardcore}
 	if GameState.online and not OnlineSession.in_room():
 		GameState.online = false
 	GameState.menu_return = Hangar.RESULTS
 	Loading.change_scene("res://scenes/menu.tscn")
 
 
-## User-requested ram bounty: 100 truguts per AI retirement caused by the local player,
-## exactly once per opponent and race, only when the last human contact is <= 5 s old.
+## User-requested Hardcore bounty: 100 truguts per AI retirement caused by the local player
+## (physical ram or SP Sebulba flame), strictly in Hardcore offline races, once per opponent.
 func _on_racer_crashed(victim: Entry) -> void:
-	if not victim.pod.ai or victim.bounty_claimed or victim.pod.ram_age > 5.0 or victim.pod.last_ram_by == null:
+	if not GameState.hardcore or not victim.pod.no_respawn or GameState.online:
 		return
-	var attacker: Object = victim.pod.last_ram_by.get_ref()
-	if attacker == null: return
+	if not victim.pod.ai or victim.bounty_claimed:
+		return
+	var vp := victim.pod
+	var attacker: Object = null
+	var ram_kill := vp.last_ram_by != null and (
+			(vp.death_cause == "pod" and vp.ram_age <= 3.5)
+			or (vp.ram_age <= 3.0 and vp.last_ram_strength >= 35.0))
+	if ram_kill:
+		attacker = vp.last_ram_by.get_ref()
+	elif vp.last_flame_by != null and vp.flame_age <= 8.0:
+		var burning := false
+		for st in vp.status:
+			if st & 8:
+				burning = true
+				break
+		if vp.death_cause == "parts" or burning:
+			attacker = vp.last_flame_by.get_ref()
+	if attacker == null:
+		return
 	for entry in entries:
 		if entry.pod == attacker and not entry.pod.ai:
 			entry.ram_bonus += 100

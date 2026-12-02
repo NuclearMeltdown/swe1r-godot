@@ -1,18 +1,56 @@
 #!/usr/bin/env bash
-# Launches the SWE1R-Godot GUI Launcher & Patcher on Linux and Steam Deck (x86_64).
-# Requires no sudo, pacman, or Proton. Downloads native Godot 4.7.2 + uv/Python once into local folders.
+# Single Linux / Steam Deck (x86_64) entry point for SWE1R-Godot (GNU GPL-3.0).
+# Default launches the GUI Launcher & Patcher; `--play` launches the ported game directly.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME="$ROOT/.runtime"
 ENGINE_DIR="$ROOT/engine"
-mkdir -p "$RUNTIME" "$ENGINE_DIR"
-touch "$ENGINE_DIR/._sc_"
 
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
     echo "SWE1R-Godot Linux launcher requires x86_64 Linux (or Steam Deck Desktop/Gaming Mode)." >&2
     exit 1
 fi
+
+WANT_PLAY=0
+WANT_CHECK=0
+HAS_DECK=0
+REST_ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --play) WANT_PLAY=1 ;;
+        --check-runtime) WANT_CHECK=1 ;;
+        --steam-deck)
+            HAS_DECK=1
+            REST_ARGS+=("$arg")
+            ;;
+        *) REST_ARGS+=("$arg") ;;
+    esac
+done
+
+is_deck_env() {
+    [[ "${SteamDeck:-0}" == "1" || -d /home/deck || "${USER:-}" == "deck" ]]
+}
+
+if [[ $WANT_PLAY -eq 1 && -f "$ROOT/game/data/setup.json" ]]; then
+    GODOT="$ENGINE_DIR/Godot_v4.7.2-stable_linux.x86_64"
+    if [[ ! -x "$GODOT" && -x "$RUNTIME/Godot_v4.7.2-stable_linux.x86_64" ]]; then
+        GODOT="$RUNTIME/Godot_v4.7.2-stable_linux.x86_64"
+    fi
+    if [[ -x "$GODOT" ]]; then
+        if [[ ! -f "$ROOT/game/.godot/global_script_class_cache.cfg" ]]; then
+            "$GODOT" --headless --path "$ROOT/game" --import
+        fi
+        GAME_ARGS=()
+        if [[ $HAS_DECK -eq 0 ]] && (is_deck_env || grep -q '"steam_deck": true' "$ROOT/port-install.json" 2>/dev/null); then
+            GAME_ARGS=("--" "--steam-deck")
+        fi
+        exec "$GODOT" --path "$ROOT/game" "${GAME_ARGS[@]}" "${REST_ARGS[@]}"
+    fi
+fi
+
+mkdir -p "$RUNTIME" "$ENGINE_DIR"
+touch "$ENGINE_DIR/._sc_"
 
 download() {
     local url="$1" output="$2" digest="$3"
@@ -59,17 +97,14 @@ if [[ ! -f "$ROOT/game/addons/webrtc_native/lib/libwebrtc_native.linux.template_
     "$PYTHON" -I "$ROOT/tools/bootstrap.py" --webrtc
 fi
 
-EXTRA_ARGS=()
-HAS_DECK=0
-for arg in "$@"; do
-    [[ "$arg" == "--steam-deck" ]] && HAS_DECK=1
-done
-if [[ "${1:-}" == --check-runtime ]]; then
+if [[ $WANT_CHECK -eq 1 ]]; then
     "$PYTHON" -c 'import pefile; print("PASS local Python importers")'
     exec "$GODOT" --headless --version
 fi
-if [[ $HAS_DECK -eq 0 && ( "${SteamDeck:-0}" == "1" || -d /home/deck || "${USER:-}" == "deck" ) ]]; then
+
+EXTRA_ARGS=()
+if [[ $HAS_DECK -eq 0 ]] && is_deck_env; then
     EXTRA_ARGS+=("--steam-deck")
 fi
 
-exec "$GODOT" --path "$ROOT/patcher" -- --python="$PYTHON" "${EXTRA_ARGS[@]}" "$@"
+exec "$GODOT" --path "$ROOT/patcher" -- --python="$PYTHON" "${EXTRA_ARGS[@]}" "${REST_ARGS[@]}"

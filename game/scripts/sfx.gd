@@ -229,6 +229,15 @@ func _update(id: int, priority: int, p: float, vol: float, loop: bool) -> bool:
 	return false
 
 
+func playback_phase(id: int) -> float:
+	for i in VOICES:
+		if _ids[i] == id and _players[i].playing and _players[i].stream != null:
+			var length := _players[i].stream.get_length()
+			if length > 0.001:
+				return fposmod(_players[i].get_playback_position() / length, 1.0)
+	return -1.0
+
+
 func _start(id: int, priority: int, p: float, vol: float, bus: StringName, loop: bool) -> void:
 	if is_music(id):
 		priority = LOOPING_PRIORITY

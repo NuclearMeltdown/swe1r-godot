@@ -171,7 +171,7 @@ func _make_manifest() -> void:
 	match_id = "%s-%s" % [GameState.online_seed, Time.get_ticks_usec()]
 	var rows = []
 	for human: Dictionary in GameState.online_roster:
-		var stats = GameState.mp_stats_for(int(human.pilot), GameState.online_upgrade_level)
+		var stats = GameState.mp_stats_for(int(human.pilot), GameState.online_upgrade_level, GameState.online_stats_mode, GameState.online_base_pilot)
 		var row_dict := _manifest_row(String(human.id), int(human.pilot), false, stats, 0.5)
 		row_dict["name"] = String(human.get("name", ""))
 		rows.append(row_dict)
@@ -182,7 +182,7 @@ func _make_manifest() -> void:
 	if GameState.online_bots:
 		while rows.size() < 12:
 			var pilot = pool.pop_back()
-			var stats = GameState.mp_stats_for(pilot, GameState.online_upgrade_level)
+			var stats = GameState.mp_stats_for(pilot, GameState.online_upgrade_level, GameState.online_stats_mode, GameState.online_base_pilot)
 			var skill = clampf([0.15,0.5,0.85][GameState.ai_speed] + rng.randf_range(-0.12,0.12), 0.0, 1.0)
 			rows.append(_manifest_row("ai:%d" % rows.size(), pilot, true, stats, skill))
 	var slots = range(rows.size())
@@ -410,7 +410,7 @@ func _on_packet(packet: Dictionary) -> void:
 		"race_event":
 			var entry = _by_owner.get(String(packet.get("owner", "")))
 			if entry == null: return
-			if packet.get("event") == "flame": entry.pod.start_flame_attack()
+			if packet.get("event") == "flame": return
 			elif packet.get("event") == "taunt" and _numbers([packet.get("slot")],1,10000.0): _play_taunt(entry, int(packet.slot))
 		"race_abort":
 			_fail_room(Ui320.own("The host ended the race.", "Der Host hat das Rennen beendet."))
@@ -491,10 +491,8 @@ func render_step(dt: float) -> void:
 		if p._model: p._model.animate(p,dt)
 
 
-func _on_flame(entry) -> void:
-	if not host: return
-	race._resolve_flame_attack(entry.pod.global_position,entry.pod)
-	OnlineSession.send_packet({type = "race_event",match = match_id,owner = entry.owner,event = "flame"})
+func _on_flame(_entry) -> void:
+	return
 
 
 func _on_taunt(slot: int, entry) -> void:

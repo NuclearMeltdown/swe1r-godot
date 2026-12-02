@@ -202,6 +202,29 @@ func fill_shared_engines() -> void:
 				part(k).add_child(ch.duplicate())
 
 
+## Hides imported static 2D exhaust nozzle sprites/cones (part28/29/42/43 and tex 116/117)
+## for menu/holo/taunt display pods so no leftover 2D exhaust planes appear in pod selection.
+func hide_exhaust_sprites() -> void:
+	if _root == null:
+		return
+	for n: Node in _root.find_children("*", "Node3D", true, false):
+		if n.name in ["part28", "part29", "part42", "part43"]:
+			(n as Node3D).visible = false
+		var mi := n as MeshInstance3D
+		if mi == null or mi.mesh == null:
+			continue
+		var all_ex := mi.mesh.get_surface_count() > 0
+		for s in mi.mesh.get_surface_count():
+			var mat := mi.mesh.surface_get_material(s) as ShaderMaterial
+			if mat != null and int(mat.get_meta("tex_id", -1)) in [116, 117]:
+				mat.set_shader_parameter("opacity", 0.0)
+				mat.set_shader_parameter("emission_boost", 0.0)
+			else:
+				all_ex = false
+		if all_ex:
+			mi.visible = false
+
+
 ## Hangs the parts of alt model `alt` into this pod model where the game puts them
 ## (swrModel_FixupAltNodePointers 0x448c70). The nodes stay in alt.nodes, so alt keeps
 ## animating them; a node listed for a second parent is drawn there as a copy.

@@ -185,6 +185,12 @@ def get_ffmpeg(provided: Path | None, progress: Progress, optional: bool = True)
 def write_launchers(destination: Path, engine_name: str, deck: bool, final_destination: Path | None = None):
     profile = " -- --steam-deck" if deck else ""
     if os.name == "nt":
+        win_exe = ROOT / "SWE1R-Godot.exe"
+        if not win_exe.is_file():
+            win_exe = ROOT / "tools" / "build" / "SWE1R-Godot.exe"
+        if win_exe.is_file():
+            shutil.copy2(win_exe, destination / "SWE1R-Godot.exe")
+            return
         console_name = engine_name.replace(".exe", "_console.exe")
         text = (
             '@echo off\r\n'
@@ -200,6 +206,12 @@ def write_launchers(destination: Path, engine_name: str, deck: bool, final_desti
         (destination / "Play.bat").write_text(text, encoding="utf-8", newline="")
         (destination / "Spielen.bat").write_text(text, encoding="utf-8", newline="")
     else:
+        lin_entry = ROOT / "SWE1R-Godot"
+        if lin_entry.is_file():
+            dst = destination / "SWE1R-Godot"
+            dst.write_bytes(lin_entry.read_bytes().replace(b"\r\n", b"\n"))
+            dst.chmod(0o755)
+            return
         launcher = destination / "Spielen.sh"
         sh_body = ('#!/usr/bin/env bash\nset -euo pipefail\nROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n'
                    + 'if [[ ! -f "$ROOT/game/.godot/global_script_class_cache.cfg" ]]; then\n'
@@ -430,10 +442,14 @@ def install(args, progress: Progress):
         }
         (ROOT / MARKER).write_text(json.dumps(state, indent=2), encoding="utf-8")
         if os.name != "nt":
-            play_sh = ROOT / "Play.sh"
-            if play_sh.is_file():
-                play_sh.chmod(0o755)
-            steam_shortcut.write_desktop_entry(ROOT, script_path=play_sh if play_sh.is_file() else None)
+            lin_entry = ROOT / "SWE1R-Godot"
+            if lin_entry.is_file():
+                lin_entry.chmod(0o755)
+            else:
+                play_sh = ROOT / "Play.sh"
+                if play_sh.is_file():
+                    play_sh.chmod(0o755)
+                steam_shortcut.write_desktop_entry(ROOT, script_path=play_sh if play_sh.is_file() else None)
         steam_res, steam_warn = _maybe_add_steam_shortcut(ROOT, args, progress)
         done_msg = "Patch complete! Click PLAY GAME to race."
         if steam_warn:
@@ -525,6 +541,7 @@ def _maybe_add_steam_shortcut(target: Path, args, progress: Progress) -> tuple[d
             app_name=getattr(args, "shortcut_name", steam_shortcut.DEFAULT_APP_NAME),
             close_steam=bool(getattr(args, "close_steam", True)),
             progress_cb=lambda msg: progress.emit("steam", msg, 98),
+            godot_exe=getattr(args, "godot", None),
         )
         return res, None
     except (OSError, ValueError, RuntimeError, FileNotFoundError) as exc:
@@ -597,6 +614,7 @@ def steam_shortcut_action(args, progress: Progress):
     res = steam_shortcut.add_shortcut(
         target, app_name=name, close_steam=close_steam,
         progress_cb=lambda msg: progress.emit("steam", msg, 60),
+        godot_exe=getattr(args, "godot", None),
     )
     verb = "Added" if res.get("added", 0) > 0 else "Updated"
     msg = f"{verb} {name} in Steam! Switch to Gaming Mode (or restart Steam) to launch directly."

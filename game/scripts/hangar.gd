@@ -1535,6 +1535,9 @@ func _load_pod(p: int) -> void:
 				_pod_models[0].graft(m)       # engines and cockpit into the pod (AltN)
 	if not _pod_models.is_empty() and _pod_models[0].model_id == int(pd.pod):
 		_pod_models[0].fill_shared_engines()
+	for m in _pod_models:
+		if m is OrigModel:
+			m.hide_exhaust_sprites()
 	_apply_pod_pose()
 	for m in _pod_models:
 		if m is OrigModel:
@@ -4927,6 +4930,7 @@ func _taunt_pod(pilot: int, pos: Vector3) -> void:
 	if models[0].model_id == int(pd.pod):
 		models[0].fill_shared_engines()
 	for m in models:
+		m.hide_exhaust_sprites()
 		m.set_scene_pose(true)
 	var box := AABB()
 	var first := true
@@ -5304,10 +5308,15 @@ func _mp_pod_select(dt: float) -> void:
 		mp.set_local_pod(p, false)
 
 	var lv := clampi(int(mp.settings.upgrade_level) if mp else GameState.online_upgrade_level, 0, 5)
-	var kmh := GameState.mp_upgrade_speed_kmh(lv)
+	var mode := String(mp.settings.get("stats_mode", GameState.online_stats_mode)) if mp else GameState.online_stats_mode
+	var base_p := clampi(int(mp.settings.get("base_pilot", GameState.online_base_pilot)) if mp else GameState.online_base_pilot, 0, 22)
+	var kmh := GameState.mp_upgrade_speed_kmh(lv, mode, base_p)
 	if show_stats:
-		stats_panel(105, 126, GameState.stat_bars(GameState.mp_stats_for(p, lv)))
-		ui.text(188, 212, "~f4~c~s" + (Ui320.own("COSMETIC / LV.%d (%d KM/H)", "KOSMETISCH / ST.%d (%d KM/H)") % [lv, kmh]), CYAN)
+		stats_panel(105, 126, GameState.stat_bars(GameState.mp_stats_for(p, lv, mode, base_p)))
+		var mode_tag := (Ui320.own("FAIRPLAY (%s) / LV.%d (%d KM/H)", "FAIRPLAY (%s) / ST.%d (%d KM/H)") % [GameState.mp_short_pilot_name(base_p).to_upper(), lv, kmh]) \
+				if mode == GameState.MP_STATS_IDENTICAL \
+				else (Ui320.own("BALANCED / LV.%d (%d KM/H)", "AUSGEGLICHEN / ST.%d (%d KM/H)") % [lv, kmh])
+		ui.text(188, 212, "~f4~c~s" + mode_tag, CYAN)
 
 	var total_players := maxi(mp.members.size(), 1) if mp else 1
 	var ready_players: int = mp.confirmed_pod_count() if mp else 0

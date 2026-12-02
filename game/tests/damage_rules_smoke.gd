@@ -85,6 +85,43 @@ func _ready() -> void:
 			"zero damage changed the parts")
 	gs.free()
 
+	# Asymmetric engine damage pull: damaged side pulls toward that side, starting progressively.
+	p = fresh()
+	p.inp = PodInput.new()
+	p.inp.throttle = 1.0
+	p.throttle_settled = true
+	p.health = PackedFloat32Array([0.0, 0.0, 0.0, 0.55, 0.55, 0.55])
+	p._control(1.0 / 30.0)
+	check(p.turn_rate_target < -1.0, "right engine damage must pull pod right (got %.3f)" % p.turn_rate_target)
+	p.free()
+
+	p = fresh()
+	p.inp = PodInput.new()
+	p.inp.throttle = 1.0
+	p.throttle_settled = true
+	p.health = PackedFloat32Array([0.55, 0.55, 0.55, 0.0, 0.0, 0.0])
+	p._control(1.0 / 30.0)
+	check(p.turn_rate_target > 1.0, "left engine damage must pull pod left (got %.3f)" % p.turn_rate_target)
+	p.free()
+
+	p = fresh()
+	p.inp = PodInput.new()
+	p.inp.throttle = 1.0
+	p.throttle_settled = true
+	p.health = PackedFloat32Array([0.55, 0.55, 0.55, 0.55, 0.55, 0.55])
+	p._control(1.0 / 30.0)
+	check(is_zero_approx(p.turn_rate_target), "balanced engine wear must cancel net steering pull")
+	p.free()
+
+	p = fresh()
+	p.inp = PodInput.new()
+	p.inp.throttle = 1.0
+	p.throttle_settled = true
+	p.status[0] = 0x10
+	p._control(1.0 / 30.0)
+	check(p.turn_rate_target > 0.5, "blown left engine must pull left, not right (got %.3f)" % p.turn_rate_target)
+	p.free()
+
 	if not failed:
-		print("PASS damage rules: guard bits, boost cancel, damage immunity, 1.0 cap and peak health")
+		print("PASS damage rules: guard bits, boost cancel, damage immunity, 1.0 cap, peak health and engine pull")
 	get_tree().quit(1 if failed else 0)

@@ -12,7 +12,7 @@ signal flame_attack                     # the local player's Sebulba flamejet fi
 signal taunt_voice(sound_slot: int)      # mapped voice-bank slot for the remote racer
 
 const UNIT := 1.0 / 3.6                  # m per original unit
-const FRAME_RATE := 60.0                 # per-frame factors of the original assume this
+const FRAME_RATE := 30.0                 # per-frame factors of the original match 30 Hz physics + smooth interpolation
 const DEAD_TIME := 2.5                   # 'Deth' camera: 1 s pulling back from the crash, 1.5 s along the spline
 const GRAVITY_SCALE := 32.0
 const RAY_SKIN := 2.0                    # rays start 2 u off, walls push 2 u clear
@@ -36,6 +36,7 @@ var _thrust_hold := 0.0                  # swrControl_thrustHoldTime
 var _boost_hold := 0.0                   # swrControl_boostHoldTime
 var _taunt_tap_window := 0.0
 var flame_attack_cooldown := 0.0
+var _flame_hit_cd := 0.0
 
 # Read by HUD, model, race and AI.
 var heat := 100.0                        # engineTemp, 100 = cool
@@ -79,6 +80,9 @@ var velocity_collision_op := Vector3.ZERO  # pod-pod push, folded into the frame
 var vehicle_bump_timer := 0.0            # rand 2..8 s after a pod-pod hit ('VhLt')
 var ram_age := 99.0                      # ours: seconds since the last pod-pod hit (duel music)
 var last_ram_by: WeakRef                 # credit a recent physical collision, without retaining wrecks
+var last_ram_strength := 0.0             # peak recent shove magnitude (pod units/s) for bounty attribution
+var flame_age := 99.0                    # seconds since last enemy flamejet ignition
+var last_flame_by: WeakRef               # attacker whose Sebulba flame ignited this pod
 var scrape_spray: Array = [null, null]    # this tick's SetupScrapeSpray (wall, pod), units; PodModel shows it
 var scrape_audio_pending := false         # survives the visual consumer until the sound step
 var wall_pushback := Vector3.ZERO
@@ -185,6 +189,19 @@ func cockpit_eye() -> Node3D:
 	return _model.eye if _model else null
 
 
+func cockpit_rest_eye_world() -> Vector3:
+	if _model == null or _model.eye == null:
+		return global_position
+	if _model.rest_eye_local != Vector3.ZERO and _model._lean != null:
+		return _model._lean.global_transform * _model.rest_eye_local
+	return _model.eye.global_position
+
+
+func set_cockpit_view(active: bool) -> void:
+	if _model != null:
+		_model.set_cockpit_ego_hidden(active)
+
+
 func speed_kmh() -> float:
 	return speed_value
 
@@ -197,6 +214,7 @@ func _physics_process(delta: float) -> void:
 	var dt := clampf(delta, 0.002, 0.1)
 	_taunt_tap_window = maxf(_taunt_tap_window - dt, 0.0)
 	flame_attack_cooldown = maxf(flame_attack_cooldown - dt, 0.0)
+	_flame_hit_cd = maxf(_flame_hit_cd - dt, 0.0)
 	_wall_scrape_dmg_cd = maxf(_wall_scrape_dmg_cd - dt, 0.0)
 	_zon_entry_grace = maxf(_zon_entry_grace - dt, 0.0)
 	if invinc_timer > 0.0:
@@ -205,6 +223,7 @@ func _physics_process(delta: float) -> void:
 		invincible = false
 	vibration = maxf(vibration - dt, 0.0)
 	ram_age += dt
+	flame_age += dt
 	if vibration <= 0.0:
 		for i in 6:
 			if not status[i] & 8:
@@ -330,7 +349,7 @@ func _handle_taunt() -> void:
 	var sound_slot := Sfx.voice_random(1, speaker, candidates, voice_pos)
 	if sound_slot >= 0:
 		taunt_voice.emit(sound_slot)
-	if speaker != 2 or flame_attack_cooldown > 0.0:
+	if speaker != 2 or GameState.online or flame_attack_cooldown > 0.0:
 		return
 	start_flame_attack()
 	flame_attack.emit()
@@ -347,15 +366,72 @@ func flame_attack_origin() -> Vector3:
 	return _model.flame_origin(self) if _model else global_position
 
 
+func is_flame_attack_active() -> bool:
+	return not GameState.online and not dead and not out and not exploding and not invincible and _model != null and _model.is_flame_firing()
+
+
+func flame_jet_points() -> Array[Vector3]:
+	if _model != null:
+		return _model.flame_jet_points(self)
+	var b := global_basis
+	var p0 := global_position + (-b.z + 5.0 * b.x) * UNIT
+	return [p0, p0 + b.x.normalized() * 4.5, p0 + b.x.normalized() * 5.2 + b.z.normalized() * 2.2]
+
+
+## Continuous volumetric flamejet hitbox: ignites live rivals inside the active right-flank stream.
+func apply_flame_jet_contact(pts: Array[Vector3], attacker: Pod = null, hit_radius := 3.8) -> bool:
+	if GameState.online or self == attacker or dead or out or invincible or finished or exploding or pts.size() < 2 or _flame_hit_cd > 0.0:
+		return false
+	var right_n := global_basis.x.normalized()
+	var probes: Array[Vector3] = [
+		global_position,
+		global_position + right_n * 1.4,
+		global_position - right_n * 1.4,
+	]
+	var min_d2 := INF
+	var best_pt := pts[0]
+	for i in pts.size() - 1:
+		var a := pts[i]
+		var b := pts[i + 1]
+		for pr: Vector3 in probes:
+			var cp := Geometry3D.get_closest_point_to_segment(pr, a, b)
+			var d2 := pr.distance_squared_to(cp)
+			if d2 < min_d2:
+				min_d2 = d2
+				best_pt = cp
+	if min_d2 > hit_radius * hit_radius:
+		return false
+	_flame_hit_cd = 0.40
+	var source_side := global_basis.inverse() * (best_pt - global_position)
+	var first := 0 if source_side.x < 0.0 else 3
+	var unlit: Array[int] = []
+	for k in 3:
+		if (status[first + k] & 8) == 0:
+			unlit.append(first + k)
+	var part: int = unlit[randi() % unlit.size()] if not unlit.is_empty() else (first + randi_range(0, 2))
+	status[part] |= 8
+	if attacker != null:
+		last_flame_by = weakref(attacker)
+		flame_age = 0.0
+	_take_damage(part, 0.08)
+	repair_hold = 0.0
+	repair_timer = 0.0
+	_update_fire_audio()
+	return true
+
+
 ## swrRace_SpawnFlameAttack: nearby live pods catch fire on one engine in the attacked side.
 func apply_flame_attack(origin: Vector3, attacker: Pod = null) -> bool:
-	if self == attacker or dead or out or invincible or finished or exploding:
+	if GameState.online or self == attacker or dead or out or invincible or finished or exploding:
 		return false
 	if global_position.distance_to(origin) > FLAME_ATTACK_RADIUS * UNIT:
 		return false
 	var source_side := global_basis.inverse() * (origin - global_position)
 	var first := 0 if source_side.x < 0.0 else 3
 	status[first + randi_range(0, 2)] |= 8
+	if attacker != null:
+		last_flame_by = weakref(attacker)
+		flame_age = 0.0
 	_update_fire_audio()
 	return true
 
@@ -443,15 +519,22 @@ func _control(dt: float) -> void:
 
 	var steer := inp.steer
 	if throttle_settled and not braking:
-		var pen := 0.0
+		var left_pull := 0.0
+		var right_pull := 0.0
 		for i in 6:
-			if health[i] > 0.8:
-				pen += -0.33 if i < 3 else 0.33
-		if damaged & 1:
-			pen += 0.2
-		elif damaged & 2:
-			pen -= 0.2
-		steer += pen * 1.5 * 0.6
+			var w := 0.0
+			if health[i] > 0.20:
+				w += pow((health[i] - 0.20) / 0.80, 1.35) * 0.28
+			if status[i] & 8:
+				w += 0.14
+			if status[i] & 0x14:
+				w += 0.22
+			if i < 3:
+				left_pull += w
+			else:
+				right_pull += w
+		var pen := clampf(right_pull - left_pull, -1.0, 1.0)
+		steer += pen * 0.72
 
 	_engine_fire(dt)
 	_repair(dt)
@@ -1067,7 +1150,19 @@ func needs_guide_arrow() -> bool:
 			if terrain_mesh >= 0 and terrain_mesh < track.mesh_unk1.size() \
 					and (track.mesh_unk1[terrain_mesh] & 8) != 0:
 				return false
-	return checkpoint_count > 4 or speed_value < 60.0
+	if checkpoint_count > 4:
+		return true
+	var fwd := -global_basis.z
+	fwd.y = 0.0
+	var track_fwd := cursor.matrix().basis.y
+	track_fwd.y = 0.0
+	if fwd.length_squared() > 1e-6 and track_fwd.length_squared() > 1e-6:
+		var align := fwd.normalized().dot(track_fwd.normalized())
+		if align < -0.35:
+			return true
+		if speed_value < 60.0 and align < 0.35:
+			return true
+	return false
 
 
 # swrRace_UpdateSplineBinding: ground that isn't the mesh under the cursor names its own
@@ -1403,6 +1498,10 @@ func _pod_collision(old: Vector3, pos: Vector3, dt: float) -> Vector3:
 	var loss_b := push_b.length() / dt
 	# swrRace_HandleWallScrapeHit 0x479d40: sparks 6 units towards the other pod (bumpDirection)
 	var nb := Vector3(n.x, 0.0, n.y)
+	if ram_age > 1.5 or loss_a >= last_ram_strength or last_ram_by == null or last_ram_by.get_ref() != b:
+		last_ram_strength = loss_a
+	if b.ram_age > 1.5 or loss_b >= b.last_ram_strength or b.last_ram_by == null or b.last_ram_by.get_ref() != self:
+		b.last_ram_strength = loss_b
 	last_ram_by = weakref(b)
 	b.last_ram_by = weakref(self)
 	_queue_scrape(1, {s = 0.2, len = 0.0, pos = pos - nb * 6.0, dir = nb})

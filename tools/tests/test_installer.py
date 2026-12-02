@@ -73,17 +73,33 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(args.target.exists())
         self.assertEqual(before, self.snapshot())
 
-    def test_linux_launcher_quotes_spaces_and_uses_final_path(self):
-        stage = self.root / "stage"
-        (stage / "game" / "data").mkdir(parents=True)
-        (stage / "game" / "data" / "application.png").write_bytes(b"png")
-        final = self.root / 'Port 100% $game'
+    def test_single_executable_launchers_and_desktop_escaping(self):
+        stage_lin = self.root / "stage_lin"
+        stage_lin.mkdir()
         with mock.patch.object(installer.os, "name", "posix"):
-            installer.write_launchers(stage, "godot", True, final)
-        shell = (stage / "Spielen.sh").read_text()
-        desktop = (stage / "SWE1R-Godot.desktop").read_text()
-        self.assertIn('"$ROOT/engine/godot" --path "$ROOT/game" -- --steam-deck "$@"', shell)
-        self.assertNotIn(str(stage), desktop)
+            installer.write_launchers(stage_lin, "godot", True, self.root / 'Port 100% $game')
+        self.assertTrue((stage_lin / "SWE1R-Godot").is_file())
+        self.assertFalse((stage_lin / "Play.sh").exists())
+        self.assertFalse((stage_lin / "Spielen.sh").exists())
+        self.assertFalse((stage_lin / "SWE1R-Godot.desktop").exists())
+
+        stage_win = self.root / "stage_win"
+        stage_win.mkdir()
+        with mock.patch.object(installer.os, "name", "nt"):
+            installer.write_launchers(stage_win, "godot.exe", False)
+        self.assertTrue((stage_win / "SWE1R-Godot.exe").is_file())
+        self.assertEqual(list(stage_win.glob("*.bat")), [])
+
+        stage_desk = self.root / "stage_desk"
+        (stage_desk / "game" / "data").mkdir(parents=True)
+        (stage_desk / "SWE1R-Godot").write_text("#!/usr/bin/env bash\n", encoding="utf-8", newline="\n")
+        (stage_desk / "game" / "data" / "application.png").write_bytes(b"png")
+        desktop_file = steam_shortcut.write_desktop_entry(
+            stage_desk,
+            script_path=self.root / 'Port 100% $game' / "SWE1R-Godot",
+            icon_path=stage_desk / "game" / "data" / "application.png",
+        )
+        desktop = desktop_file.read_text(encoding="utf-8")
         self.assertIn('100%% \\$game', desktop)
         self.assertIn('Icon=', desktop)
         self.assertIn('application.png', desktop)
@@ -158,18 +174,26 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(res2["imported_tgfd"])
         self.assertTrue(res2["skipped_tgfd"])
 
-    def _make_deck_port(self) -> Path:
+    def _make_deck_port(self, single_exec: bool = True) -> Path:
         port = self.root / "SWE1R-Godot Deck"
         (port / "game" / "data").mkdir(parents=True)
-        (port / "Play.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8", newline="\n")
+        if single_exec:
+            (port / "SWE1R-Godot").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8", newline="\n")
+        else:
+            (port / "Play.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8", newline="\n")
         (port / "game" / "data" / "application.png").write_bytes(b"fake-png")
         return port
 
-    def test_steam_shortcut_create_preserve_update_remove(self):
-        port = self._make_deck_port()
+    def test_steam_shortcut_create_preserve_update_remove_and_artwork(self):
+        port = self._make_deck_port(single_exec=True)
         fake_home = self.root / "home"
         acc_cfg = fake_home / ".local" / "share" / "Steam" / "userdata" / "12345678" / "config"
         acc_cfg.mkdir(parents=True)
+        cache_dir = fake_home / ".local" / "share" / "Steam" / "appcache" / "librarycache" / "808910" / "abc123"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "library_600x900.jpg").write_bytes(b"capsule-jpg-data" * 10)
+        (cache_dir / "header.jpg").write_bytes(b"header-jpg-data" * 10)
+        (cache_dir / "library_hero.jpg").write_bytes(b"hero-jpg-data" * 10)
         vdf_path = acc_cfg / "shortcuts.vdf"
 
         existing_retro = [
@@ -182,16 +206,27 @@ class InstallerTests(unittest.TestCase):
             (steam_shortcut.TAG_UINT32, "LastPlayTime", 1700000000),
             (steam_shortcut.TAG_MAP, "tags", [(steam_shortcut.TAG_STRING, "0", "Emulation")]),
         ]
+        legacy_swe = [
+            (steam_shortcut.TAG_UINT32, "appid", 0x81234567),
+            (steam_shortcut.TAG_STRING, "AppName", "SWE1R-Godot"),
+            (steam_shortcut.TAG_STRING, "Exe", f'"{port / "Play.sh"}"'),
+            (steam_shortcut.TAG_UINT32, "LastPlayTime", 1733000000),
+            (steam_shortcut.TAG_MAP, "tags", [(steam_shortcut.TAG_STRING, "0", "Favorites")]),
+        ]
         orig_bytes = steam_shortcut.dumps_vdf([
-            (steam_shortcut.TAG_MAP, "shortcuts", [(steam_shortcut.TAG_MAP, "0", existing_retro)]),
+            (steam_shortcut.TAG_MAP, "shortcuts", [
+                (steam_shortcut.TAG_MAP, "0", existing_retro),
+                (steam_shortcut.TAG_MAP, "1", legacy_swe),
+            ]),
         ])
         vdf_path.write_bytes(orig_bytes)
 
         with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
-            res = steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home)
+            res = steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home, fetch_artwork=False)
         self.assertEqual(res["accounts"], ["12345678"])
-        self.assertEqual(res["added"], 1)
-        self.assertEqual(res["updated"], 0)
+        self.assertEqual(res["added"], 0)
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["launch_options"], "--play")
         self.assertEqual((acc_cfg / "shortcuts.vdf.swe1r-backup").read_bytes(), orig_bytes)
 
         raw = vdf_path.read_bytes()
@@ -206,43 +241,41 @@ class InstallerTests(unittest.TestCase):
         swe_entry = entries[1][2]
         self.assertEqual(entries[1][1], "1")
         swe_map = steam_shortcut._entry_dict(swe_entry)
-        expected_exe = f'"{(port / "Play.sh").resolve()}"'
+        expected_exe = f'"{(port / "SWE1R-Godot").resolve()}"'
         self.assertEqual(swe_map["appname"][1], "SWE1R-Godot")
         self.assertEqual(swe_map["exe"][1], expected_exe)
+        self.assertEqual(swe_map["launchoptions"][1], "--play")
         self.assertEqual(swe_map["startdir"][1], f'"{port.resolve()}"')
         self.assertEqual(swe_map["icon"][1], str((port / "game" / "data" / "application.png").resolve()))
-        self.assertEqual(swe_map["appid"][1] & 0x80000000, 0x80000000)
-
-        # Simulate user tags/playtime added in Steam, then verify idempotent update preserves them
-        for i, (t, k, v) in enumerate(swe_entry):
-            if k == "LastPlayTime":
-                swe_entry[i] = (t, k, 1733000000)
-            elif k == "tags":
-                swe_entry[i] = (t, k, [(steam_shortcut.TAG_STRING, "0", "Favorites")])
-        entries[1] = (steam_shortcut.TAG_MAP, "1", swe_entry)
-        vdf_path.write_bytes(steam_shortcut.dumps_vdf(parsed))
+        self.assertEqual(swe_map["lastplaytime"][1], 1733000000)
+        self.assertEqual(swe_map["tags"][1], [(steam_shortcut.TAG_STRING, "0", "Favorites")])
+        appid_u = swe_map["appid"][1] & 0xFFFFFFFF
+        self.assertEqual(appid_u & 0x80000000, 0x80000000)
+        self.assertTrue((acc_cfg / "grid" / f"{appid_u}p.png").is_file())
+        self.assertTrue((acc_cfg / "grid" / f"{appid_u}.png").is_file())
+        self.assertTrue((acc_cfg / "grid" / f"{appid_u}_hero.jpg").is_file())
 
         with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
             st = steam_shortcut.shortcut_status(port, home=fake_home)
             self.assertTrue(st["installed"])
-            res_upd = steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home)
-        self.assertEqual(res_upd["added"], 0)
-        self.assertEqual(res_upd["updated"], 1)
-        parsed2 = steam_shortcut.loads_vdf(vdf_path.read_bytes())[0][2]
-        self.assertEqual(len(parsed2), 2)
-        upd_map = steam_shortcut._entry_dict(parsed2[1][2])
-        self.assertEqual(upd_map["lastplaytime"][1], 1733000000)
-        self.assertEqual(upd_map["tags"][1], [(steam_shortcut.TAG_STRING, "0", "Favorites")])
-
-        # Clean removal keeps RetroArch at "0"
-        with mock.patch.object(steam_shortcut, "is_steam_running", return_value=False):
             rem = steam_shortcut.remove_shortcut(port, close_steam=False, home=fake_home)
             st_after = steam_shortcut.shortcut_status(port, home=fake_home)
         self.assertEqual(rem["removed"], 1)
         self.assertFalse(st_after["installed"])
+        self.assertFalse((acc_cfg / "grid" / f"{appid_u}p.png").exists())
+        self.assertFalse((acc_cfg / "grid" / f"{appid_u}.png").exists())
+        self.assertFalse((acc_cfg / "grid" / f"{appid_u}_hero.jpg").exists())
         rem_entries = steam_shortcut.loads_vdf(vdf_path.read_bytes())[0][2]
         self.assertEqual(len(rem_entries), 1)
         self.assertEqual(rem_entries[0][2], existing_retro)
+
+    def test_release_layout_single_executables(self):
+        import package_release as pr
+        self.assertEqual(pr.WIN_ROOT_FILES, ["tools/build/SWE1R-Godot.exe"])
+        self.assertEqual(pr.ARCHIVE_REMAP.get("tools/build/SWE1R-Godot.exe"), "SWE1R-Godot.exe")
+        self.assertEqual(pr.LINUX_ROOT_FILES, ["SWE1R-Godot", "docs/steam-deck.md"])
+        self.assertIn(".bat", pr.FORBIDDEN_EXTS)
+        self.assertIn(".sh", pr.FORBIDDEN_EXTS)
 
     def test_steam_shortcut_deduplicates_symlinks_and_skips_uid_zero(self):
         fake_home = self.root / "home_uid"

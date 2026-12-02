@@ -68,6 +68,8 @@ const RESOLUTIONS := [Vector2i(1280, 720), Vector2i(1280, 800), Vector2i(1366, 7
 const FPS_CAPS := [0, 30, 60, 90, 120, 144, 165, 240]
 const ASPECT_MODES := ["AUTO", "4:3", "16:9", "21:9", "16:10"]
 const QUALITY_MODES := ["STEAM DECK", "BALANCED", "HIGH"]
+const TEX_FILTERS := ["PIXELATED", "SMOOTH", "SHARP"]
+const PAD_PRESETS := ["FREE LOOK", "ROLL STICK"]
 const DEFAULT_RES := Vector2i(1600, 900)
 const PAD_NAMES := {JOY_BUTTON_A: "A", JOY_BUTTON_B: "B", JOY_BUTTON_X: "X", JOY_BUTTON_Y: "Y",
 		JOY_BUTTON_LEFT_SHOULDER: "LB", JOY_BUTTON_RIGHT_SHOULDER: "RB", JOY_BUTTON_BACK: "BACK",
@@ -90,6 +92,8 @@ var fps_cap := 60               # 0 = unlimited
 var lensflare := true
 var aspect_mode := 0           # AUTO follows the window; fixed modes preserve their ratio with bars
 var graphics_quality := 1
+var texture_filter := 2          # 0 PIXELATED, 1 SMOOTH, 2 SHARP
+var rumble := true
 var hd_models := true
 var hd_ui := true
 var audio := DEFAULT_AUDIO.duplicate()
@@ -99,9 +103,13 @@ const LANGUAGE_LABELS := {"en":"ENGLISH","de":"DEUTSCH"}
 
 var debug_bindings := false
 var _ready_done := false
+var _rumble_pulses: Array[Dictionary] = []
+var _rumble_cont: Dictionary = {}
+var _rumble_active := false
 
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	debug_bindings = OS.get_cmdline_user_args().has("--debug") or OS.get_cmdline_user_args().has("--test")
 	language = "de" if OS.get_locale_language() == "de" and Ui320.available_languages().has("de") else "en"
 	_apply_window_icon()
@@ -116,6 +124,8 @@ func _ready() -> void:
 	for bus in ["Voice", "Sfx3D"]:
 		AudioServer.add_bus()
 		AudioServer.set_bus_name(AudioServer.bus_count - 1, bus)
+	_attach_audio_limiter(0, -1.0, -3.0, 8.0)
+	_attach_audio_limiter(AudioServer.get_bus_index("Sfx3D"), -1.5, -4.0, 6.0)
 	get_window().size_changed.connect(_render_scale)
 	if OS.get_environment("SteamDeck") == "1" or OS.get_cmdline_user_args().has("--steam-deck"):
 		fullscreen = true
@@ -139,6 +149,9 @@ func _ready() -> void:
 		if arg.begins_with("--quality="):
 			var quality := QUALITY_MODES.find(arg.trim_prefix("--quality=").replace("-", " ").to_upper())
 			if quality >= 0: graphics_quality = quality
+		if arg.begins_with("--tex-filter="):
+			var tf := TEX_FILTERS.find(arg.trim_prefix("--tex-filter=").to_upper())
+			if tf >= 0: texture_filter = tf
 		if arg.begins_with("--fps=") and arg.trim_prefix("--fps=").is_valid_int():
 			fps_cap = clampi(arg.trim_prefix("--fps=").to_int(), 0, 1000)
 		if arg == "--no-vsync": vsync = false
@@ -176,6 +189,52 @@ func default_bindings(pad: bool) -> void:
 			InputMap.action_add_event("respawn", pad_button(JOY_BUTTON_BACK))
 		else:
 			InputMap.action_add_event("respawn", key(KEY_BACKSPACE))
+
+
+## Applies a named controller preset while keeping all non-conflicting pad bindings clean.
+## Preset 0 ("FREE LOOK"): LB/RB = Roll Left/Right, Right Stick = Free-Look.
+## Preset 1 ("ROLL STICK"): Right Stick X = Roll Left/Right, LB/RB freed for Look Left/Right (+ Back).
+func apply_pad_preset(preset: int) -> void:
+	default_bindings(true)
+	if preset == 1:
+		set_binding("roll_left", BUTTON, -1, null)
+		set_binding("roll_right", BUTTON, -1, null)
+		set_binding("roll_left", AXIS, -1, pad_axis(JOY_AXIS_RIGHT_X, -1.0))
+		set_binding("roll_right", AXIS, -1, pad_axis(JOY_AXIS_RIGHT_X, 1.0))
+
+
+func _matches_roll_buttons_default() -> bool:
+	var bl := bindings("roll_left", BUTTON)
+	var br := bindings("roll_right", BUTTON)
+	return bl.size() == 1 and bl[0].button_index == JOY_BUTTON_LEFT_SHOULDER \
+			and br.size() == 1 and br[0].button_index == JOY_BUTTON_RIGHT_SHOULDER \
+			and bindings("roll_left", AXIS).is_empty() and bindings("roll_right", AXIS).is_empty()
+
+
+func _matches_roll_stick_preset() -> bool:
+	var al := bindings("roll_left", AXIS)
+	var ar := bindings("roll_right", AXIS)
+	return al.size() == 1 and al[0].axis == JOY_AXIS_RIGHT_X and al[0].axis_value < 0.0 \
+			and ar.size() == 1 and ar[0].axis == JOY_AXIS_RIGHT_X and ar[0].axis_value > 0.0 \
+			and bindings("roll_left", BUTTON).is_empty() and bindings("roll_right", BUTTON).is_empty()
+
+
+func pad_preset() -> int:
+	for a in PAD_BUTTONS:
+		if a in ["roll_left", "roll_right"]:
+			continue
+		var cur_b := bindings(a, BUTTON)
+		var def_b: Array = PAD_BUTTONS[a]
+		if cur_b.size() != def_b.size():
+			return -1
+		for idx in def_b.size():
+			if cur_b[idx].button_index != def_b[idx]:
+				return -1
+	if _matches_roll_buttons_default():
+		return 0
+	if _matches_roll_stick_preset():
+		return 1
+	return -1
 
 
 static func kind_of(e: InputEvent) -> int:
@@ -265,6 +324,7 @@ func resolutions() -> Array:
 func apply_video() -> void:
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if vsync else DisplayServer.VSYNC_DISABLED)
 	Engine.max_fps = fps_cap
+	RenderingServer.global_shader_parameter_set("n64_tex_filter", clampi(texture_filter, 0, TEX_FILTERS.size() - 1))
 	var w := get_window()
 	if aspect_mode == 0:
 		w.content_scale_size = Vector2i.ZERO
@@ -336,7 +396,8 @@ func apply_hd() -> void:
 func snapshot() -> Dictionary:
 	var d := {resolution = resolution, fullscreen = fullscreen, vsync = vsync, fps_cap = fps_cap,
 			lensflare = lensflare, aspect_mode = aspect_mode,
-			graphics_quality = graphics_quality, hd_models = hd_models, hd_ui = hd_ui,
+			graphics_quality = graphics_quality, texture_filter = texture_filter, rumble = rumble,
+			hd_models = hd_models, hd_ui = hd_ui,
 			audio = audio.duplicate(), language = language, events = {}}
 	for a in KEYS:
 		d.events[a] = InputMap.action_get_events(a)
@@ -346,7 +407,8 @@ func snapshot() -> Dictionary:
 func restore(d: Dictionary) -> void:
 	var video: bool = d.resolution != resolution or d.fullscreen != fullscreen or d.vsync != vsync \
 			or d.fps_cap != fps_cap or int(d.get("aspect_mode", 0)) != aspect_mode \
-			or int(d.get("graphics_quality", 1)) != graphics_quality
+			or int(d.get("graphics_quality", 1)) != graphics_quality \
+			or int(d.get("texture_filter", 2)) != texture_filter
 	resolution = d.resolution
 	fullscreen = d.fullscreen
 	vsync = d.vsync
@@ -354,6 +416,10 @@ func restore(d: Dictionary) -> void:
 	lensflare = d.lensflare
 	aspect_mode = clampi(int(d.get("aspect_mode", 0)), 0, ASPECT_MODES.size() - 1)
 	graphics_quality = clampi(int(d.get("graphics_quality", 1)), 0, QUALITY_MODES.size() - 1)
+	texture_filter = clampi(int(d.get("texture_filter", 2)), 0, TEX_FILTERS.size() - 1)
+	rumble = bool(d.get("rumble", true))
+	if not rumble:
+		stop_rumble()
 	hd_models = bool(d.get("hd_models", hd_models))
 	hd_ui = bool(d.get("hd_ui", hd_ui))
 	audio = d.audio.duplicate()
@@ -385,8 +451,10 @@ func save(path := SETTINGS) -> void:
 	c.set_value("video", "lensflare", lensflare)
 	c.set_value("video", "aspect_mode", aspect_mode)
 	c.set_value("video", "graphics_quality", graphics_quality)
+	c.set_value("video", "texture_filter", texture_filter)
 	c.set_value("video", "hd_models", hd_models)
 	c.set_value("video", "hd_ui", hd_ui)
+	c.set_value("pad", "rumble", rumble)
 	for k in audio:
 		c.set_value("audio", k, audio[k])
 	for a in BINDABLE:
@@ -411,6 +479,8 @@ func _load(path := SETTINGS) -> void:
 	lensflare = c.get_value("video", "lensflare", true)
 	aspect_mode = clampi(int(c.get_value("video", "aspect_mode", aspect_mode)), 0, ASPECT_MODES.size() - 1)
 	graphics_quality = clampi(int(c.get_value("video", "graphics_quality", graphics_quality)), 0, QUALITY_MODES.size() - 1)
+	texture_filter = clampi(int(c.get_value("video", "texture_filter", texture_filter)), 0, TEX_FILTERS.size() - 1)
+	rumble = bool(c.get_value("pad", "rumble", rumble))
 	hd_models = bool(c.get_value("video", "hd_models", hd_models))
 	hd_ui = bool(c.get_value("video", "hd_ui", hd_ui))
 	audio.master = roundi(c.get_value("audio", "volume", 1.0) * 100.0)   # the old master volume
@@ -456,3 +526,84 @@ func _input(event: InputEvent) -> void:
 func _ensure(action: String) -> void:
 	if not InputMap.has_action(action):
 		InputMap.add_action(action, 0.15)
+
+
+func _attach_audio_limiter(bus_idx: int, ceiling_db: float, threshold_db: float, soft_ratio: float) -> void:
+	if bus_idx < 0:
+		return
+	var lim := AudioEffectLimiter.new()
+	lim.ceiling_db = ceiling_db
+	lim.threshold_db = threshold_db
+	lim.soft_clip_db = 2.0
+	lim.soft_clip_ratio = soft_ratio
+	AudioServer.add_bus_effect(bus_idx, lim)
+
+
+func right_stick_bound_to_gameplay() -> bool:
+	for a in BINDABLE:
+		for e: InputEvent in bindings(a, AXIS):
+			if e is InputEventJoypadMotion and (e.axis == JOY_AXIS_RIGHT_X or e.axis == JOY_AXIS_RIGHT_Y):
+				return true
+	return false
+
+
+func shoulders_free_for_look() -> bool:
+	for a in BINDABLE:
+		for e: InputEvent in bindings(a, BUTTON):
+			if e is InputEventJoypadButton and (e.button_index == JOY_BUTTON_LEFT_SHOULDER or e.button_index == JOY_BUTTON_RIGHT_SHOULDER):
+				return false
+	return true
+
+
+func rumble_pulse(weak: float, strong: float, duration: float) -> void:
+	if not rumble or duration <= 0.0 or Input.get_connected_joypads().is_empty():
+		return
+	if _rumble_pulses.size() >= 8:
+		_rumble_pulses.pop_front()
+	_rumble_pulses.append({weak = clampf(weak, 0.0, 1.0), strong = clampf(strong, 0.0, 1.0), left = duration})
+
+
+func set_rumble_channel(channel: StringName, weak: float, strong: float) -> void:
+	var w := clampf(weak, 0.0, 1.0)
+	var s := clampf(strong, 0.0, 1.0)
+	if w <= 0.001 and s <= 0.001:
+		_rumble_cont.erase(channel)
+	else:
+		_rumble_cont[channel] = Vector2(w, s)
+
+
+func stop_rumble() -> void:
+	_rumble_pulses.clear()
+	_rumble_cont.clear()
+	for dev in Input.get_connected_joypads():
+		Input.stop_joy_vibration(dev)
+	_rumble_active = false
+
+
+func _process(dt: float) -> void:
+	if not rumble or get_tree().paused:
+		if _rumble_active:
+			stop_rumble()
+		return
+	var weak := 0.0
+	var strong := 0.0
+	for k in _rumble_cont:
+		var v: Vector2 = _rumble_cont[k]
+		weak = maxf(weak, v.x)
+		strong = maxf(strong, v.y)
+	var kept: Array[Dictionary] = []
+	for p in _rumble_pulses:
+		var rem: float = float(p.left) - dt
+		if rem > 0.0:
+			weak = maxf(weak, float(p.weak))
+			strong = maxf(strong, float(p.strong))
+			p.left = rem
+			kept.append(p)
+	_rumble_pulses = kept
+	var pads := Input.get_connected_joypads()
+	if (weak > 0.01 or strong > 0.01) and not pads.is_empty():
+		for dev in pads:
+			Input.start_joy_vibration(dev, weak, strong, 0.12)
+		_rumble_active = true
+	elif _rumble_active:
+		stop_rumble()

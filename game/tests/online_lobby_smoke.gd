@@ -49,22 +49,44 @@ func _ready() -> void:
 	GameState.online_all_unlocked = false
 	GameState.all_tracks = prev_all
 
-	# 3. Cosmetic pod fair-play equalization across Anakin(0), Sebulba(2), Mars Guo(8), Jinn Reeso(23) for levels 0..5
-	var last_speed := 0.0
+	# 3. MP Balanced mode (default: 23-pod average speed + duty-cycle boost + un-damped own handling)
+	#    & Fairplay identical mode (selectable base pilot).
+	check(GameState.online_stats_mode == GameState.MP_STATS_BALANCED and GameState.online_base_pilot == 0,
+			"MP default stats mode should be balanced with base_pilot=0")
+	var last_bal_speed := 0.0
 	for lv in range(0, 6):
-		var ref := GameState.mp_stats_for(0, lv)
-		check(is_equal_approx(ref.max_speed, float(GameState.mp_upgrade_speed_kmh(lv))),
-				"Unexpected MP max_speed at level %d: %.1f" % [lv, ref.max_speed])
-		check(ref.max_speed >= last_speed, "Max speed should be monotonic across levels")
-		last_speed = ref.max_speed
-		for pid in [2, 8, 23]:
-			var s := GameState.mp_stats_for(pid, lv)
-			for field in ["traction", "turn_response", "max_turn_rate", "acceleration",
-					"max_speed", "air_brake", "deceleration", "boost_thrust",
-					"heat_rate", "cool_rate", "repair_rate", "bump_mass",
-					"damage_immunity", "intersect_radius"]:
-				check(is_equal_approx(float(s.get(field)), float(ref.get(field))),
-						"Pod %d field %s diverged from baseline at lv %d" % [pid, field, lv])
+		var ref_bal := GameState.mp_stats_for(0, lv, GameState.MP_STATS_BALANCED)
+		check(roundi(ref_bal.max_speed) == GameState.mp_upgrade_speed_kmh(lv, GameState.MP_STATS_BALANCED),
+				"Balanced km/h readout mismatch at lv %d" % lv)
+		check(ref_bal.max_speed >= last_bal_speed, "Balanced max speed should be monotonic across levels")
+		last_bal_speed = ref_bal.max_speed
+		var ref_duty := ref_bal.cool_rate / (ref_bal.heat_rate + ref_bal.cool_rate)
+		var lvs := PackedByteArray([lv, lv, lv, lv, lv, lv, lv])
+		var hps := PackedByteArray([255, 255, 255, 255, 255, 255, 255])
+		for pid in range(0, 25):
+			var sb := GameState.mp_stats_for(pid, lv, GameState.MP_STATS_BALANCED)
+			var native := GameState.stats_for(pid, lvs, hps)
+			for eq_field in ["max_speed", "acceleration", "boost_thrust", "bump_mass", "damage_immunity", "intersect_radius"]:
+				check(is_equal_approx(float(sb.get(eq_field)), float(ref_bal.get(eq_field))),
+						"Balanced pod %d %s diverged from 23-pod average at lv %d" % [pid, eq_field, lv])
+			for own_field in ["traction", "turn_response", "max_turn_rate", "air_brake", "deceleration", "repair_rate", "heat_rate"]:
+				check(is_equal_approx(float(sb.get(own_field)), float(native.get(own_field))),
+						"Balanced pod %d %s did not keep un-damped native value at lv %d" % [pid, own_field, lv])
+			var duty := sb.cool_rate / (sb.heat_rate + sb.cool_rate)
+			check(absf(duty - ref_duty) < 0.001,
+					"Balanced pod %d duty cycle %.4f diverged from target %.4f at lv %d" % [pid, duty, ref_duty, lv])
+		for base_p in [0, 2]:
+			var ref_fp := GameState.mp_stats_for(0, lv, GameState.MP_STATS_IDENTICAL, base_p)
+			check(roundi(ref_fp.max_speed) == GameState.mp_upgrade_speed_kmh(lv, GameState.MP_STATS_IDENTICAL, base_p),
+					"Fairplay km/h readout mismatch at lv %d base %d" % [lv, base_p])
+			for pid in [0, 2, 8, 19, 23]:
+				var sf := GameState.mp_stats_for(pid, lv, GameState.MP_STATS_IDENTICAL, base_p)
+				for field in ["traction", "turn_response", "max_turn_rate", "acceleration",
+						"max_speed", "air_brake", "deceleration", "boost_thrust",
+						"heat_rate", "cool_rate", "repair_rate", "bump_mass",
+						"damage_immunity", "intersect_radius"]:
+					check(is_equal_approx(float(sf.get(field)), float(ref_fp.get(field))),
+							"Fairplay pod %d field %s diverged from base %d at lv %d" % [pid, field, base_p, lv])
 
 	# 4. Weighted track voting (1 vote = 1 ticket) + 60s timer & early-skip
 	var rng := RandomNumberGenerator.new()

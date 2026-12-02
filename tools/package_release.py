@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build clean, asset-free release archives for swe1r-godot (Windows x64 ZIP and Linux x86_64 tar.gz).
 
-Windows ZIP includes portable Godot 4.7.2 + Win64 WebRTC native DLLs + Launcher.bat.
-Linux/Steam Deck tar.gz includes Linux x86_64 WebRTC .so libraries + Launcher.sh / Play.sh / SteamDeck-Einrichten.sh.
+Windows ZIP includes portable Godot 4.7.2 + Win64 WebRTC native DLLs + single launcher SWE1R-Godot.exe (zero .bat files).
+Linux/Steam Deck tar.gz includes Linux x86_64 WebRTC .so libraries + single entry point SWE1R-Godot (zero .sh clutter).
 Both contain ZERO original LucasArts assets/code, ZERO pre-bundled HD packs (optional via GUI checkbox),
 and ZERO personal local paths.
 """
@@ -27,19 +27,15 @@ COMMON_ROOT_FILES = [
 ]
 
 WIN_ROOT_FILES = [
-    "Launcher.bat",
-    "Patcher.bat",
-    "Setup.bat",
-    "Einrichten.bat",
-    "Play.bat",
-    "Spielen.bat",
-    "Editor.bat",
+    "tools/build/SWE1R-Godot.exe",
 ]
 
+ARCHIVE_REMAP = {
+    "tools/build/SWE1R-Godot.exe": "SWE1R-Godot.exe",
+}
+
 LINUX_ROOT_FILES = [
-    "Launcher.sh",
-    "Play.sh",
-    "SteamDeck-Einrichten.sh",
+    "SWE1R-Godot",
     "docs/steam-deck.md",
 ]
 
@@ -71,6 +67,12 @@ TOOLS_ALLOW = [
     "pc_sprite_slots.json",
     "pc_ui_layout.json",
     "bootstrap.py",
+    "build_launchers.py",
+    "compose_steam_artwork.gd",
+    "launcher/swe1r_launcher_win.c",
+    "launcher/swe1r_launcher_win.rc",
+    "assets/godot_badge.png",
+    "assets/godot_launcher.ico",
     "exe_compat.py",
     "convert_videos.ps1",
     "convert_znm.py",
@@ -120,13 +122,13 @@ FORBIDDEN_PARTS = {
     "data",
 }
 
-FORBIDDEN_EXTS = {".sav", ".dat", ".wav", ".mp3", ".ogv", ".import", ".bin", ".7z", ".zip"}
+FORBIDDEN_EXTS = {".sav", ".dat", ".wav", ".mp3", ".ogv", ".import", ".bin", ".7z", ".zip", ".bat", ".sh"}
 
 TEXT_EXTS = {
-    ".py", ".gd", ".tscn", ".md", ".bat", ".sh", ".json", ".js",
+    ".py", ".gd", ".tscn", ".md", ".sh", ".json", ".js", ".c", ".rc",
     ".toml", ".txt", ".gdshader", ".gdshaderinc", ".gdextension", ".uid", ".ps1",
 }
-TEXT_NAMES = {"project.godot", ".gitignore", "LICENSE"}
+TEXT_NAMES = {"project.godot", ".gitignore", "LICENSE", "SWE1R-Godot"}
 PRIVACY_NEEDLES_HEX = ("616c6578616e646572", "616c657868", "6869727468", "676d61696c")
 PRIVACY_RE = re.compile("|".join(bytes.fromhex(h).decode() for h in PRIVACY_NEEDLES_HEX), re.IGNORECASE)
 
@@ -185,7 +187,7 @@ def validate_entry(path: Path, target_os: str) -> None:
     ext = path.suffix.lower()
     if ext in FORBIDDEN_EXTS:
         raise ValueError(f"Forbidden file extension {ext} in {rel}")
-    if ext == ".exe" and not (target_os == "windows" and rel in WIN_ENGINE_FILES):
+    if ext == ".exe" and not (target_os == "windows" and rel in (WIN_ENGINE_FILES + WIN_ROOT_FILES)):
         raise ValueError(f"Unexpected executable in {target_os} package: {rel}")
     if ext in TEXT_EXTS or path.name in TEXT_NAMES:
         text = path.read_text(encoding="utf-8", errors="strict")
@@ -203,7 +205,8 @@ def build_zip(output: Path) -> dict:
     with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in paths:
             rel = p.relative_to(ROOT).as_posix()
-            zf.write(p, f"{TOP}/{rel}")
+            arc_rel = ARCHIVE_REMAP.get(rel, rel)
+            zf.write(p, f"{TOP}/{arc_rel}")
     tmp.replace(output)
     return {"output": str(output), "files": len(paths), "bytes": output.stat().st_size}
 
@@ -219,11 +222,12 @@ def build_linux_tarball(output: Path) -> dict:
         for p in paths:
             rel = p.relative_to(ROOT).as_posix()
             data = p.read_bytes()
-            if p.suffix == ".sh":
+            is_exec = (p.name == "SWE1R-Godot") or (p.suffix == ".sh")
+            if is_exec:
                 data = data.replace(b"\r\n", b"\n")
             entry = tarfile.TarInfo(f"{TOP}/{rel}")
             entry.size = len(data)
-            entry.mode = 0o755 if p.suffix == ".sh" else 0o644
+            entry.mode = 0o755 if is_exec else 0o644
             tar.addfile(entry, io.BytesIO(data))
             manifest[rel] = hashlib.sha256(data).hexdigest()
         mf_bytes = json.dumps({"format": 2, "original_game_assets": False, "sha256": manifest}, indent=2).encode("utf-8")
@@ -238,7 +242,7 @@ def build_linux_tarball(output: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["win64", "linux", "all"], default="all")
-    parser.add_argument("--version", default="v0.1.1")
+    parser.add_argument("--version", default="v0.1.2")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
 

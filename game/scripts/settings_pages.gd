@@ -26,8 +26,10 @@ const KEY_NONE: Array[int] = []
 const PAD_ROWS := {39: "camera", 43: "brake", 45: "throttle", 47: "boost", 49: "slide", 57: "repair",
 		41: "look_back", 51: "roll_left", 53: "roll_right", 55: "taunt", 90020: "hud_mode"}
 const AXIS_ROWS := {62: ["steer_right", "steer_left"], 59: ["brake", ""],
-		63: ["nose_down", "nose_up"], 61: ["throttle", ""]}
-const PAD_NONE := [60]
+		63: ["nose_down", "nose_up"], 60: ["roll_right", "roll_left"], 61: ["throttle", ""]}
+const PAD_NONE: Array[int] = []
+const PAD_RUMBLE := 84
+const PAD_PRESET := 90030
 const FIXED_KEYS := [KEY_ESCAPE, KEY_BACKSPACE, KEY_F12]   # cancel, respawn, screenshot
 # video page rows (the original's three boxes plus a copy below them)
 const V_FULL := 98
@@ -39,6 +41,7 @@ const V_ASPECT := 90004
 const V_QUALITY := 90005
 const V_HD_MODELS := 90006
 const V_HD_UI := 90007
+const V_TEX_FILTER := 90008
 # audio page: sliders and boxes -> Controls.audio key (hi-res 10052 stays hidden)
 const A_SLIDERS := {10046: "sfx", 10047: "music", 10048: "gain", 90002: "master"}
 const A_MASTER_LABEL := 90003   # a copy of the effects slider and its label beside the sound-system box
@@ -92,13 +95,15 @@ func _opened(page: int) -> void:
 			pc.clone(V_LENS, V_ASPECT, 30)
 			pc.clone(V_ASPECT, V_QUALITY, 30)
 			var hd_y := -60
+			pc.clone(10043, V_TEX_FILTER, hd_y, 300)
+			hd_y += 30
 			if OrigModel.has_hd_models():
 				pc.clone(10043, V_HD_MODELS, hd_y, 300)
 				hd_y += 30
 			if Ui320.has_hd_ui():
 				pc.clone(10043, V_HD_UI, hd_y, 300)
 				hd_y += 30
-			for id: int in [V_RES, V_FPS, V_ASPECT, V_QUALITY]:
+			for id: int in [V_RES, V_FPS, V_ASPECT, V_QUALITY, V_TEX_FILTER]:
 				pc.spin_ids[id] = true
 				pc.box_off[id] = true
 				pc.dropdown_ids[id] = true
@@ -117,13 +122,22 @@ func _opened(page: int) -> void:
 		P_PAD:
 			pc.clone(55, 90020, 36)
 			pc.texts[90020] = Ui320.own("~sHUD Mode","~sAnzeigemodus")
-			pc.off_ids.merge({84: true, 85: true, 86: true, 88: true, 77: true, 78: true})
+			pc.clone(PAD_RUMBLE, PAD_PRESET, 29, -20)
+			var pr_node := pc.node(PAD_PRESET)
+			pr_node.rect[2] = 610
+			pr_node.children = []
+			pc.off_ids.merge({85: true, 86: true, 88: true, 77: true, 78: true})
+			pc.on_ids.merge({PAD_RUMBLE: true, PAD_PRESET: true})
+			pc.spin_ids[PAD_PRESET] = true
+			pc.dropdown_ids[PAD_PRESET] = true
+			pc.box_off[PAD_PRESET] = true
 			pc.off_match.append_array([[1, 1, 365], [1, 1, 351], [1, 7, 270]])
 			pc.drop_focus([200009, 200010] + PAD_NONE)
 			_layout_binding_tables(page)
 			for id: int in AXIS_ROWS:
 				if AXIS_ROWS[id][1] != "":
 					pc.spin_ids[id] = true
+			pc.custom_draw = _draw_pad_map
 		P_KEYS:
 			pc.clone(55, 90020, 36)
 			pc.clone(56, 90021, 36)
@@ -196,6 +210,7 @@ func _defaults(page: int) -> void:
 			Controls.lensflare = true
 			Controls.aspect_mode = 0
 			Controls.graphics_quality = 1
+			Controls.texture_filter = 2
 			Controls.hd_models = true
 			Controls.hd_ui = true
 			Controls.apply_video()
@@ -207,6 +222,8 @@ func _defaults(page: int) -> void:
 			Controls.apply_audio()
 		P_PAD, P_KEYS:
 			Controls.default_bindings(page == P_PAD)
+			if page == P_PAD:
+				Controls.rumble = true
 
 
 func _edit(page: int, id: int, kind: String) -> void:
@@ -270,6 +287,11 @@ func _edit(page: int, id: int, kind: String) -> void:
 						pc.open_popup(id,_quality_names(),Controls.graphics_quality)
 						return
 					Controls.graphics_quality = pc.popup.sel if kind == "pick" else posmod(Controls.graphics_quality + d, Controls.QUALITY_MODES.size())
+				V_TEX_FILTER:
+					if kind == "press":
+						pc.open_popup(id, _tex_filter_names(), Controls.texture_filter)
+						return
+					Controls.texture_filter = pc.popup.sel if kind == "pick" else posmod(Controls.texture_filter + d, Controls.TEX_FILTERS.size())
 				_:
 					return
 			Controls.apply_video()
@@ -287,7 +309,19 @@ func _edit(page: int, id: int, kind: String) -> void:
 				return
 			Controls.apply_audio()
 		P_PAD:
-			if kind == "press" and (PAD_ROWS.has(id) or AXIS_ROWS.has(id)):
+			if id == PAD_PRESET:
+				if kind == "press":
+					pc.open_popup(id, _pad_preset_names(), maxi(Controls.pad_preset(), 0))
+					return
+				var next: int = int(pc.popup.sel) if kind == "pick" else posmod(maxi(Controls.pad_preset(), 0) + d, Controls.PAD_PRESETS.size())
+				Controls.apply_pad_preset(next)
+			elif kind == "press" and id == PAD_RUMBLE:
+				Controls.rumble = pc.checked[PAD_RUMBLE]
+				if not Controls.rumble:
+					Controls.stop_rumble()
+				else:
+					Controls.rumble_pulse(0.45, 0.45, 0.16)
+			elif kind == "press" and (PAD_ROWS.has(id) or AXIS_ROWS.has(id)):
 				_capture(id)
 			elif kind != "press" and AXIS_ROWS.has(id):   # flips a stick axis
 				var row: Array = AXIS_ROWS[id]
@@ -335,14 +369,24 @@ func _input(e: InputEvent) -> void:
 			else:
 				Controls.set_binding(cell[0], Controls.KEY, cell[1], Controls.key(code))
 			_end_capture()
+		elif page == P_PAD and code == KEY_DELETE:
+			_clear_pad_binding(_cap)
+			_end_capture()
 	elif page != P_PAD:
 		return
 	elif e is InputEventJoypadButton:
 		get_viewport().set_input_as_handled()
 		if e.button_index == JOY_BUTTON_START:
 			_end_capture()
-		elif PAD_ROWS.has(_cap) and e.button_index != JOY_BUTTON_BACK:
-			Controls.set_binding(PAD_ROWS[_cap], Controls.BUTTON, -1, Controls.pad_button(e.button_index))
+		elif e.button_index == JOY_BUTTON_BACK:
+			_clear_pad_binding(_cap)
+			_end_capture()
+		elif PAD_ROWS.has(_cap):
+			var act: String = PAD_ROWS[_cap]
+			Controls.set_binding(act, Controls.BUTTON, -1, Controls.pad_button(e.button_index))
+			if act in ["roll_left", "roll_right"]:
+				Controls.set_binding("roll_left", Controls.AXIS, -1, null)
+				Controls.set_binding("roll_right", Controls.AXIS, -1, null)
 			_end_capture()
 	elif e is InputEventJoypadMotion and absf(e.axis_value) > 0.6 and AXIS_ROWS.has(_cap):
 		get_viewport().set_input_as_handled()
@@ -352,6 +396,9 @@ func _input(e: InputEvent) -> void:
 			var b := Controls.bindings(row[0], Controls.AXIS)
 			value = b[0].axis_value if not b.is_empty() else 1.0
 		_set_axis(row, e.axis, value)
+		if row[0] == "roll_right":
+			Controls.set_binding("roll_left", Controls.BUTTON, -1, null)
+			Controls.set_binding("roll_right", Controls.BUTTON, -1, null)
 		_end_capture()
 
 
@@ -368,6 +415,7 @@ func _refresh(page: int) -> void:
 			pc.texts[V_LENS] = Ui320.own("LENS FLARE","LINSENREFLEXE")
 			pc.texts[V_ASPECT] = Ui320.own("ASPECT RATIO  ","SEITENVERHÄLTNIS  ")+Controls.ASPECT_MODES[Controls.aspect_mode]
 			pc.texts[V_QUALITY] = Ui320.own("QUALITY  ","QUALITÄT  ")+_quality_names()[Controls.graphics_quality]
+			pc.texts[V_TEX_FILTER] = Ui320.own("TEXTURE FILTER  ","TEXTURFILTER  ")+_tex_filter_names()[clampi(Controls.texture_filter, 0, 2)]
 			pc.checked[V_FULL] = Controls.fullscreen
 			pc.checked[V_VSYNC] = Controls.vsync
 			pc.checked[V_LENS] = Controls.lensflare
@@ -386,6 +434,11 @@ func _refresh(page: int) -> void:
 				pc.checked[id] = Controls.audio[A_TOGGLES[id]]
 		P_PAD:
 			pc.texts[90020] = Ui320.own("~sHUD Mode","~sAnzeigemodus")
+			pc.texts[PAD_RUMBLE] = "VIBRATION"
+			pc.checked[PAD_RUMBLE] = Controls.rumble
+			var p_idx := Controls.pad_preset()
+			var p_lbl := _pad_preset_names()[p_idx] if p_idx >= 0 else Ui320.own("CUSTOM","EIGEN")
+			pc.texts[PAD_PRESET] = Ui320.own("PRESET  ","VORLAGE  ") + p_lbl
 			for id: int in PAD_ROWS:
 				pc.values[id] = _name(Controls.bindings(PAD_ROWS[id], Controls.BUTTON), 0)
 			for id: int in AXIS_ROWS:
@@ -410,6 +463,186 @@ static func _res_name(r: Vector2i) -> String:
 
 static func _quality_names() -> PackedStringArray:
 	return PackedStringArray(["STEAM DECK",Ui320.own("BALANCED","AUSGEWOGEN"),Ui320.own("HIGH","HOCH")])
+
+
+static func _tex_filter_names() -> PackedStringArray:
+	return PackedStringArray([Ui320.own("PIXELATED","PIXELIG"),Ui320.own("SMOOTH","WEICH"),Ui320.own("SHARP","SCHARF")])
+
+
+static func _pad_preset_names() -> PackedStringArray:
+	return PackedStringArray([Ui320.own("FREE LOOK","FREIE KAMERA"),Ui320.own("ROLL STICK","ROLL-STICK")])
+
+
+func _short_action(a: String) -> String:
+	match a:
+		"throttle": return Ui320.own("THRUST", "SCHUB")
+		"brake": return Ui320.own("BRAKE", "BREMSE")
+		"boost": return "BOOST"
+		"repair": return Ui320.own("REPAIR", "REPAR.")
+		"slide": return Ui320.own("SLIDE", "DRIFT")
+		"roll_left": return "ROLL L"
+		"roll_right": return "ROLL R"
+		"camera": return Ui320.own("CAMERA", "KAMERA")
+		"look_back": return Ui320.own("LOOK BK", "RUECKBL")
+		"taunt": return Ui320.own("TAUNT", "SPOTT")
+		"hud_mode": return "HUD"
+		"steer_left", "steer_right": return Ui320.own("STEER", "LENKEN")
+		"nose_down", "nose_up": return Ui320.own("PITCH", "NEIGEN")
+	return a.to_upper()
+
+
+func _bound_for_button(btn: int) -> String:
+	for a in Controls.BINDABLE:
+		for e: InputEvent in Controls.bindings(a, Controls.BUTTON):
+			if e is InputEventJoypadButton and e.button_index == btn:
+				return _short_action(a)
+	return "-"
+
+
+func _bound_for_axis(ax: int) -> String:
+	for a in Controls.BINDABLE:
+		for e: InputEvent in Controls.bindings(a, Controls.AXIS):
+			if e is InputEventJoypadMotion and e.axis == ax:
+				return _short_action(a)
+	return "-"
+
+
+func _draw_pad_map(ui: PcUi, k: Vector2) -> void:
+	var card := Rect2(294, 144, 332, 232)
+	ui.draw_rect(Rect2(card.position * k, card.size * k), Color8(3, 17, 24, 215))
+	ui.draw_rect(Rect2(card.position * k, card.size * k), Color8(50, 220, 230), false, 1.2 * k.x)
+
+	var c_line := Color8(72, 228, 244)
+	var c_body := Color8(10, 32, 46, 238)
+	var c_wire := Color8(48, 178, 198, 210)
+	var c_gold := Color8(255, 224, 68)
+	var c_txt := Color8(183, 245, 255)
+	var c_dim := Color8(120, 182, 202)
+	var fd := ui._font(0)
+
+	# Shoulder triggers & bumpers
+	var lt_r := Rect2(409, 206, 20, 9)
+	var rt_r := Rect2(491, 206, 20, 9)
+	var lb_r := Rect2(404, 217, 30, 8)
+	var rb_r := Rect2(486, 217, 30, 8)
+	for r: Rect2 in [lt_r, rt_r, lb_r, rb_r]:
+		ui.draw_rect(Rect2(r.position * k, r.size * k), Color8(14, 46, 66, 230))
+		ui.draw_rect(Rect2(r.position * k, r.size * k), c_line, false, 1.1 * k.x)
+
+	# Ergonomic gamepad contour
+	var raw_pts := [
+		Vector2(416, 225), Vector2(444, 227), Vector2(476, 227), Vector2(504, 225),
+		Vector2(517, 232), Vector2(524, 254), Vector2(521, 286), Vector2(511, 298),
+		Vector2(499, 296), Vector2(487, 278), Vector2(433, 278), Vector2(421, 296),
+		Vector2(409, 298), Vector2(399, 286), Vector2(396, 254), Vector2(403, 232),
+		Vector2(416, 225)
+	]
+	var body_pts := PackedVector2Array()
+	for p: Vector2 in raw_pts:
+		body_pts.append(p * k)
+	ui.draw_colored_polygon(body_pts, c_body)
+	ui.draw_polyline(body_pts, c_line, 1.6 * k.x, true)
+
+	# Thumbsticks, D-pad, center buttons, ABXY diamond
+	var rs_roll := Controls.right_stick_bound_to_gameplay()
+	var lb_look := rs_roll and Controls.shoulders_free_for_look()
+	var ls_c := Vector2(422, 245)
+	var rs_c := Vector2(479, 266)
+	var dpad_c := Vector2(440, 266)
+	for st: Array in [[ls_c, c_line], [rs_c, c_gold if not rs_roll else c_line]]:
+		var sc: Vector2 = st[0]
+		var scol: Color = st[1]
+		ui.draw_circle(sc * k, 10.5 * k.x, Color8(6, 22, 34))
+		ui.draw_arc(sc * k, 10.5 * k.x, 0.0, TAU, 24, scol, 1.3 * k.x, true)
+		ui.draw_circle(sc * k, 5.2 * k.x, Color8(26, 78, 98))
+
+	ui.draw_rect(Rect2(Vector2(dpad_c.x - 7.5, dpad_c.y - 2.5) * k, Vector2(15, 5) * k), c_line, false, 1.1 * k.x)
+	ui.draw_rect(Rect2(Vector2(dpad_c.x - 2.5, dpad_c.y - 7.5) * k, Vector2(5, 15) * k), c_line, false, 1.1 * k.x)
+	ui.draw_rect(Rect2(Vector2(451, 241) * k, Vector2(6, 4) * k), c_wire, false, 1.0 * k.x)
+	ui.draw_rect(Rect2(Vector2(463, 241) * k, Vector2(6, 4) * k), c_wire, false, 1.0 * k.x)
+
+	var face_c := Vector2(498, 245)
+	var btns := [
+		[Vector2(0, -8.5), Color8(245, 200, 56)],   # Y
+		[Vector2(8.5, 0), Color8(240, 96, 84)],     # B
+		[Vector2(0, 8.5), Color8(84, 225, 130)],    # A
+		[Vector2(-8.5, 0), Color8(80, 195, 250)],   # X
+	]
+	for b_info: Array in btns:
+		var bp := face_c + (b_info[0] as Vector2)
+		ui.draw_circle(bp * k, 4.0 * k.x, b_info[1])
+
+	if lb_look:
+		ui.draw_rect(Rect2(lb_r.position * k, lb_r.size * k), c_gold, false, 1.4 * k.x)
+		ui.draw_rect(Rect2(rb_r.position * k, rb_r.size * k), c_gold, false, 1.4 * k.x)
+
+	# Helper to draw leader lines in 640-space
+	var wire := func(pts: Array, col: Color = c_wire) -> void:
+		var mapped := PackedVector2Array()
+		for pt: Vector2 in pts:
+			mapped.append(pt * k)
+		ui.draw_polyline(mapped, col, 1.0 * k.x, true)
+
+	# Left margin callouts
+	var lt_act := _bound_for_axis(JOY_AXIS_TRIGGER_LEFT)
+	var rt_act := _bound_for_axis(JOY_AXIS_TRIGGER_RIGHT)
+	var lb_act := Ui320.own("LOOK L", "BLICK L") if lb_look else _bound_for_button(JOY_BUTTON_LEFT_SHOULDER)
+	var rb_act := Ui320.own("LOOK R", "BLICK R") if lb_look else _bound_for_button(JOY_BUTTON_RIGHT_SHOULDER)
+	var dpad_act := _bound_for_button(JOY_BUTTON_DPAD_DOWN)
+	var ls_click := _bound_for_button(JOY_BUTTON_LEFT_STICK)
+	var rs_click := _bound_for_button(JOY_BUTTON_RIGHT_STICK)
+
+	ui._text640(300, 152, "LT:" + lt_act, c_txt, 0, k)
+	wire.call([Vector2(300 + ui.string_width("LT:" + lt_act, fd) + 3, 158), Vector2(419, 158), Vector2(419, 206)])
+
+	var lb_col := c_gold if lb_look else c_txt
+	ui._text640(300, 178, "LB:" + lb_act, lb_col, 0, k)
+	wire.call([Vector2(300 + ui.string_width("LB:" + lb_act, fd) + 3, 184), Vector2(408, 184), Vector2(412, 217)], lb_col if lb_look else c_wire)
+
+	var ls_txt := "LS:" + Ui320.own("STEER", "LENK")
+	ui._text640(300, 238, ls_txt, c_txt, 0, k)
+	wire.call([Vector2(300 + ui.string_width(ls_txt, fd) + 3, 245), Vector2(411, 245)])
+	ui._text640(300, 253, "LS BTN:" + ls_click, c_dim, 0, k)
+
+	var dp_txt := "DP:" + dpad_act
+	ui._text640(300, 294, dp_txt, c_txt, 0, k)
+	wire.call([Vector2(300 + ui.string_width(dp_txt, fd) + 3, 300), Vector2(440, 300), Vector2(440, 274)])
+
+	# Right margin callouts (right-aligned at x = 620)
+	var draw_r := func(y: float, txt: String, col: Color, target: Array) -> void:
+		var tw := ui.string_width(txt, fd)
+		ui._text640(620 - tw, y, txt, col, 0, k)
+		var pts: Array = [Vector2(620 - tw - 4, y + 6)] + target
+		wire.call(pts, col if col == c_gold else c_wire)
+
+	draw_r.call(152, rt_act + ":RT", c_txt, [Vector2(501, 158), Vector2(501, 206)])
+	draw_r.call(178, rb_act + ":RB", c_gold if lb_look else c_txt, [Vector2(512, 184), Vector2(508, 217)])
+	draw_r.call(214, _bound_for_button(JOY_BUTTON_Y) + ":Y", c_txt, [Vector2(524, 220), Vector2(498, 234)])
+	draw_r.call(238, _bound_for_button(JOY_BUTTON_B) + ":B", c_txt, [Vector2(508, 244)])
+	draw_r.call(262, _bound_for_button(JOY_BUTTON_A) + ":A", c_txt, [Vector2(522, 268), Vector2(500, 256)])
+	draw_r.call(286, _bound_for_button(JOY_BUTTON_X) + ":X", c_txt, [Vector2(512, 292), Vector2(490, 249)])
+
+	# Bottom summary for Right Stick & shoulder look state
+	wire.call([Vector2(479, 277), Vector2(479, 316), Vector2(460, 316), Vector2(460, 323)], c_gold)
+	var rs_label := ("RS:" + Ui320.own("ROLL L/R", "ROLLEN")) if rs_roll else ("RS:" + Ui320.own("FREE LOOK", "FREIE KAM"))
+	var rs_full := rs_label + "  /  RS BTN:" + rs_click
+	var rw := ui.string_width(rs_full, fd)
+	ui._text640(460 - rw * 0.5, 326, rs_full, c_gold, 0, k)
+
+	var hint := Ui320.own("LB/RB: LOOK L/R  /  RS: ROLL  /  LB+RB: BACK", "LB/RB: BLICK L/R  /  RS: ROLLEN  /  LB+RB: RUECK") if lb_look \
+			else Ui320.own("LB/RB: ROLL  /  RS: FREE LOOK", "LB/RB: ROLLEN  /  RS: FREIE KAM.")
+	var hw := ui.string_width(hint, fd)
+	ui._text640(460 - hw * 0.5, 349, hint, c_dim, 0, k)
+
+
+func _clear_pad_binding(cap_id: int) -> void:
+	if PAD_ROWS.has(cap_id):
+		Controls.set_binding(PAD_ROWS[cap_id], Controls.BUTTON, -1, null)
+	elif AXIS_ROWS.has(cap_id):
+		var row: Array = AXIS_ROWS[cap_id]
+		Controls.set_binding(row[0], Controls.AXIS, -1, null)
+		if row[1] != "":
+			Controls.set_binding(row[1], Controls.AXIS, -1, null)
 
 
 static func _music_names() -> PackedStringArray:

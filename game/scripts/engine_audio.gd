@@ -13,7 +13,7 @@ const GEAR_P := [0.10, 0.18, 0.25, 0.25]          # 0x4c7a88: each gear's pitch 
 const PLAYER_GAIN := 0.7                           # UpdateEngineSound passes 0.7
 const HEAR := 500.0                                # other pods: camera distance, units
 const OTHER_NEAR := 100.0                          # full-volume proximity for rival engines (chase cam offset)
-const OTHER_GAIN := 1.25                           # rival engine presence above local dual-layer engine
+const OTHER_GAIN := 1.05                           # full solo duel presence; crowd_scale + limiters prevent start-grid clipping
 const NEAR := 10.0                                 # their PlaySpatialRange distances
 const FAR := 5000.0
 const SCRAPE_VOICES := 3                           # overlapping 0x3c pool for 0.50..0.75s native cadence
@@ -24,6 +24,9 @@ static var _scrape_voices: Array[AudioStreamPlayer3D] = []
 static var _scrape_owners: Array = []
 static var _scrape_cd := 0.0                       # [0x50cb14] global 0.50..0.75s scrape cooldown
 static var _scrape_step_frame := -1
+static var _crowd_frame := -1
+static var _crowd_sum := 0.0
+static var _crowd_prev := 1.0
 
 var pod: Pod
 var planet := -1
@@ -50,6 +53,19 @@ var _replica_repairing := false
 var _replica_burning := false
 var _far_prev_dist := -1.0
 var _far_doppler := 1.0
+var _overheat_phase := 0.0
+var _scrape_rumble_t := 0.0
+var _prev_vib := 0.0
+var _was_boosting := false
+
+
+static func crowd_scale(n: float) -> float:
+	return clampf(1.0 / sqrt(maxf(n, 1.0)), 0.28, 1.0)
+
+
+func _exit_tree() -> void:
+	if not _spatial and has_node("/root/Controls"):
+		Controls.stop_rumble()
 
 
 func _ready() -> void:
@@ -99,6 +115,8 @@ func _local(dt: float) -> void:
 		_gear = 0
 		_fade = 1.0
 		_boost_played = false
+		_was_boosting = false
+		Controls.set_rumble_channel(&"boost", 0.0, 0.0)
 	var r := pod.speed_value / maxf(pod.stats.max_speed if pod.stats else 490.0, 1.0)
 	var g := _gear
 	if r < maxf(GEAR_T[g] - 0.1, 0.0):
@@ -125,10 +143,19 @@ func _local(dt: float) -> void:
 		_boost_played = true
 		# 0x46da4c PlayEngineSounds + 0x426d95 local bypass: 0x72 plays centered 2D, pitch 0.25, gain PLAYER_GAIN.
 		Sfx.play(0x72, 7, 0.25, PLAYER_GAIN)
+		Controls.rumble_pulse(0.45, 0.52, 0.18)
 	elif pod.boosting and not _boosting_before:
 		# 0x46bdd8 BoostCharge + 0x426d95 local bypass: 0x72 plays centered 2D, pitch 0.18..0.28, gain 1.0.
 		Sfx.play(0x72, 7, 0.18 + 0.1 * randf(), 1.0)
+		Controls.rumble_pulse(0.45, 0.52, 0.18)
 	_boosting_before = pod.boosting
+	if pod.boosting and not silent and not pod.locked:
+		Controls.set_rumble_channel(&"boost", 0.16, 0.12)
+	else:
+		Controls.set_rumble_channel(&"boost", 0.0, 0.0)
+	if pod.vibration > _prev_vib + 0.15 and not silent:
+		Controls.rumble_pulse(0.65, 0.80, 0.20)
+	_prev_vib = pod.vibration
 	# throttle layer, single local player
 	if pod.throttle > 0.5 and not silent:
 		_loop(_thr, 0xae, _pitch_base * 0.2, 0.91 * (0.3 if pod.airborne else 1.0))
@@ -146,7 +173,12 @@ func _local(dt: float) -> void:
 		Sfx.play(0x7a, 6, _pitch_base * (randf() * 0.1 + 0.15), (randf() * 0.3 + 0.5) * PLAYER_GAIN)
 
 
-func _other(dt: float = 1.0 / 60.0) -> void:
+func _other(dt: float = 1.0 / Pod.FRAME_RATE) -> void:
+	var frame := Engine.get_process_frames()
+	if frame != _crowd_frame:
+		_crowd_prev = maxf(_crowd_sum, 1.0)
+		_crowd_sum = 0.0
+		_crowd_frame = frame
 	var cam := get_viewport().get_camera_3d()
 	var d := global_position.distance_to(cam.global_position) / Pod.UNIT if cam else INF
 	if pod.out or pod.dead or pod.respawn_pending or d >= HEAR:
@@ -157,7 +189,9 @@ func _other(dt: float = 1.0 / 60.0) -> void:
 		return
 	var id := 0xa6 + (maxi(pod.pilot, 0) & 1)
 	var t := clampf((d - OTHER_NEAR) / (HEAR - OTHER_NEAR), 0.0, 1.0)
-	var gain := Sfx.gain_of(id, OTHER_GAIN) * (1.0 - t)
+	var w := 1.0 - t
+	_crowd_sum += w * w
+	var gain := Sfx.gain_of(id, OTHER_GAIN) * w * crowd_scale(_crowd_prev)
 	var spatial: bool = Controls.audio.spatial
 	# Use manual linear rolloff over OTHER_NEAR..HEAR (matching swrSound_PlaySpatial 0x426ecc
 	# without Godot's unit_size=0.2m attenuation crushing nearby enemy engines), while keeping
@@ -198,6 +232,8 @@ func _alerts(dt: float) -> void:
 		_repair_clean = 0.0
 		_burn_gap = INF
 		_repair_gap = INF
+		_overheat_phase = 0.0
+		Controls.set_rumble_channel(&"overheat", 0.0, 0.0)
 		return
 	var burning := false
 	var spraying := false
@@ -216,6 +252,19 @@ func _alerts(dt: float) -> void:
 		_burn_gap += dt
 	if pod.boosting and pod.heat < 50.0:
 		Sfx.keep(0x83, 7, 0.3 if pod.heat < 20.0 else 0.2, 0.75 if pod.heat < 20.0 else 0.5)
+		var ph := Sfx.playback_phase(0x83)
+		if ph < 0.0:
+			_overheat_phase = fposmod(_overheat_phase + dt * (1.2 if pod.heat < 20.0 else 0.8) / 0.5771, 1.0)
+			ph = _overheat_phase
+		else:
+			_overheat_phase = ph
+		if overheat_beep_active(ph):
+			Controls.set_rumble_channel(&"overheat", 0.82 if pod.heat < 20.0 else 0.46, 0.58 if pod.heat < 20.0 else 0.28)
+		else:
+			Controls.set_rumble_channel(&"overheat", 0.0, 0.0)
+	else:
+		_overheat_phase = 0.0
+		Controls.set_rumble_channel(&"overheat", 0.0, 0.0)
 	if pod.repair_held and spraying:
 		if _repair_gap > 2.0:
 			Sfx.play(0x85, 7, 0.25, 1.0)
@@ -258,6 +307,12 @@ func _replica_voices() -> void:
 func _scrapes(dt: float) -> void:
 	var pending := pod.scrape_audio_pending
 	pod.scrape_audio_pending = false
+	if not _spatial:
+		if pending and not pod.dead and not pod.out:
+			_scrape_rumble_t = 0.14
+		else:
+			_scrape_rumble_t = maxf(_scrape_rumble_t - dt, 0.0)
+		Controls.set_rumble_channel(&"scrape", 0.42 if _scrape_rumble_t > 0.0 else 0.0, 0.18 if _scrape_rumble_t > 0.0 else 0.0)
 	var frame := Engine.get_process_frames()
 	if not is_processing() or frame != _scrape_step_frame:
 		_scrape_cd = maxf(_scrape_cd - dt, 0.0)
@@ -343,14 +398,24 @@ func _crash_layers(at: Vector3) -> void:
 
 func _blowout() -> void:
 	_crash_layers(pod.global_position)
+	if not _spatial:
+		Controls.rumble_pulse(0.90, 1.0, 0.65)
 	if pod.pilot >= 0:
 		Sfx.voice(1, GameState.base_pilot(pod.pilot), 9, pod.global_position if _spatial else null)
 
 
 func _crash() -> void:
 	_crash_layers(pod.crash_position)
+	if not _spatial:
+		Controls.rumble_pulse(0.75, 0.90, 0.22)
 	if pod.pilot >= 0:
 		Sfx.voice(1, GameState.base_pilot(pod.pilot), 14, pod.crash_position if _spatial else null)
+
+
+## Matches the three discrete beep pulses inside WAV 130.wav (~0.577s) so overheat controller
+## vibration pulses strictly in sync with the audible alarm cadence.
+static func overheat_beep_active(phase: float) -> bool:
+	return (phase >= 0.0 and phase < 0.16) or (phase >= 0.29 and phase < 0.46) or (phase >= 0.62 and phase < 0.80)
 
 
 # swrSound_UpdateEngineAudio 0x427b20: thunder on planet 4, then the zones by lap progress.

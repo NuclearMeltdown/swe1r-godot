@@ -10,6 +10,7 @@ import argparse
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -88,12 +89,41 @@ def ensure_godot_windows(root: Path = ROOT, force: bool = False) -> bool:
     return True
 
 
+def ensure_venv(root: Path = ROOT) -> Path:
+    """Create tools/venv and install tools/requirements.txt if pefile is missing."""
+    venv_dir = root / "tools" / "venv"
+    if platform.system().lower() == "windows":
+        venv_py = venv_dir / "Scripts" / "python.exe"
+    else:
+        venv_py = venv_dir / "bin" / "python"
+    if not venv_py.is_file():
+        print(f"Creating Python virtual environment at {venv_dir} ...", flush=True)
+        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    probe = subprocess.run([str(venv_py), "-c", "import pefile"], capture_output=True)
+    if probe.returncode != 0:
+        req = root / "tools" / "requirements.txt"
+        print(f"Installing Python dependencies from {req} ...", flush=True)
+        subprocess.run([str(venv_py), "-m", "pip", "install", "-r", str(req)], check=True)
+    return venv_py
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--webrtc", action="store_true", help="Ensure game/addons/webrtc_native/lib binaries exist")
     ap.add_argument("--godot", action="store_true", help="Ensure portable Godot Win64 binary exists in engine/")
     ap.add_argument("--all", action="store_true", help="Ensure both Godot and WebRTC binaries exist")
-    args = ap.parse_args()
+    ap.add_argument("--launch", action="store_true", help="Bootstrap dependencies and launch the GUI Launcher")
+    args, extra = ap.parse_known_args()
+    if args.launch:
+        ensure_venv()
+        ensure_godot_windows()
+        ensure_webrtc()
+        if platform.system().lower() == "windows":
+            godot = ROOT / "engine" / f"Godot_v{GODOT_VERSION}_win64.exe"
+            subprocess.Popen([str(godot), "--path", str(ROOT / "patcher"), *extra], cwd=str(ROOT))
+        else:
+            subprocess.Popen([str(ROOT / "SWE1R-Godot"), *extra], cwd=str(ROOT))
+        return 0
     if args.all or (not args.webrtc and not args.godot):
         ensure_godot_windows()
         ensure_webrtc()

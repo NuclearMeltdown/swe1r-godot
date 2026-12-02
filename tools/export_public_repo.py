@@ -91,7 +91,7 @@ def _clean_dest_preserve_git(out: Path) -> None:
 
 def _copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if src.suffix == ".sh":
+    if src.suffix == ".sh" or src.name == "SWE1R-Godot":
         data = src.read_bytes().replace(b"\r\n", b"\n")
         dst.write_bytes(data)
     else:
@@ -101,9 +101,7 @@ def _copy_file(src: Path, dst: Path) -> None:
 def collect_public_files() -> list[Path]:
     files: list[Path] = []
     root_files = (
-        ["LICENSE", "README.md"]
-        + list(pr.WIN_ROOT_FILES)
-        + ["Launcher.sh", "Play.sh", "SteamDeck-Einrichten.sh", "docs/steam-deck.md"]
+        ["LICENSE", "README.md", "SWE1R-Godot", "docs/steam-deck.md"]
         + list(pr.PATCHER_FILES)
         + list(pr.SERVER_FILES)
     )
@@ -176,7 +174,7 @@ def audit_public_tree(out: Path, require_screenshots: bool = True) -> dict:
         ext = path.suffix.lower()
         if ext in PUBLIC_FORBIDDEN_EXTS:
             raise ValueError(f"Forbidden binary/asset file extension {ext} in {rel}")
-        if ext == ".sh" and b"\r\n" in path.read_bytes():
+        if (ext == ".sh" or path.name == "SWE1R-Godot") and b"\r\n" in path.read_bytes():
             raise ValueError(f"CRLF line endings found in POSIX script {rel}")
         if ext in pr.TEXT_EXTS or path.name in pr.TEXT_NAMES:
             text = path.read_text(encoding="utf-8", errors="strict")

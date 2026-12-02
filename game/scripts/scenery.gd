@@ -94,6 +94,10 @@ static func _planet_profile(planet: int, number: int) -> Dictionary:
 		ground_horizon = Color(0.82, 0.70, 0.54),
 		ground_bottom = Color(0.56, 0.44, 0.30),
 		sky_energy = 1.0,
+		ae_min = 82.0,
+		ae_max = 140.0,
+		ae_scale = 0.33,
+		amb_floor = 0.72,
 		sun_color = Color(1.0, 0.94, 0.84),
 		sun_energy = 1.35,
 		sun_rot = Vector3(-38.0, 35.0, 0.0),
@@ -114,28 +118,28 @@ static func _planet_profile(planet: int, number: int) -> Dictionary:
 		lut_contrast = 1.03,
 	}
 	match planet:
-		0: # Tatooine (blazing midday Sahara desert heat: crisp azure sky, bright sand glare, deep shadows)
+		0: # Tatooine (sunlit desert sky & sand, balanced highlight headroom without blowout)
 			p.key = "tatooine"
 			p.sky_top = Color(0.20, 0.54, 0.94)
 			p.sky_horizon = Color(0.94, 0.94, 0.90)
 			p.ground_horizon = Color(0.95, 0.89, 0.76)
 			p.ground_bottom = Color(0.78, 0.68, 0.52)
-			p.sky_energy = 1.50
+			p.sky_energy = 1.28
 			p.sun_color = Color(1.0, 0.97, 0.89)
-			p.sun_energy = 2.65
+			p.sun_energy = 1.85
 			p.sun2_color = Color(1.0, 0.93, 0.80)
-			p.sun2_energy = 0.52
-			p.ambient_energy = 1.00
-			p.exposure = 1.18
+			p.sun2_energy = 0.32
+			p.ambient_energy = 0.96
+			p.exposure = 1.02
 			p.fog_color = Color(0.95, 0.91, 0.82)
 			p.fog_curve = 1.65
 			p.aerial = 0.22
 			p.scatter = 0.26
-			p.lut_shadow = Color(1.02, 0.99, 0.94)
-			p.lut_mid = Color(1.05, 1.01, 0.93)
-			p.lut_high = Color(1.04, 1.02, 0.96)
-			p.lut_sat = 1.04
-			p.lut_contrast = 1.08
+			p.lut_shadow = Color(1.01, 0.99, 0.96)
+			p.lut_mid = Color(1.02, 1.00, 0.96)
+			p.lut_high = Color(1.00, 0.99, 0.97)
+			p.lut_sat = 1.03
+			p.lut_contrast = 1.02
 		1: # Ando Prime (glacial alpine ice canyons; Centrum T05 alpine dusk)
 			var centrum := number >= 3
 			p.key = "ando_%d" % int(centrum)
@@ -143,43 +147,46 @@ static func _planet_profile(planet: int, number: int) -> Dictionary:
 			p.sky_horizon = Color(0.60, 0.72, 0.88) if centrum else Color(0.88, 0.94, 1.0)
 			p.ground_horizon = Color(0.58, 0.68, 0.82) if centrum else Color(0.82, 0.90, 0.98)
 			p.ground_bottom = Color(0.36, 0.46, 0.62) if centrum else Color(0.54, 0.64, 0.78)
-			p.sky_energy = 1.0 if centrum else 1.35
+			p.sky_energy = 1.0 if centrum else 1.24
 			p.sun_color = Color(0.72, 0.84, 1.0) if centrum else Color(0.94, 0.98, 1.0)
-			p.sun_energy = 1.02 if centrum else 2.10
-			p.ambient_energy = 0.86 if centrum else 0.96
-			p.exposure = 1.05 if centrum else 1.13
+			p.sun_energy = 1.12 if centrum else 1.75
+			p.ambient_energy = 0.92 if centrum else 0.96
+			p.exposure = 1.04
+			if centrum:
+				p.ae_max = 128.0
+				p.amb_floor = 0.62
 			p.fog_color = Color(0.46, 0.56, 0.74) if centrum else Color(0.78, 0.88, 0.98)
 			p.fog_curve = 1.45
 			p.aerial = 0.38
 			p.scatter = 0.18
-			p.lut_shadow = Color(0.88, 0.96, 1.12)
-			p.lut_mid = Color(0.95, 0.99, 1.05)
-			p.lut_high = Color(1.02, 1.03, 1.04)
-			p.lut_sat = 1.06
-			p.lut_contrast = 1.06
-		2: # Aquilaris (sunlit tropical ocean world vs moody Sunken City T07)
+			p.lut_shadow = Color(0.90, 0.97, 1.10)
+			p.lut_mid = Color(0.96, 0.99, 1.04)
+			p.lut_high = Color(1.01, 1.02, 1.03)
+			p.lut_sat = 1.04
+			p.lut_contrast = 1.02
+		2: # Aquilaris (sunlit tropical ocean world vs readable Sunken City T07)
 			var sunken := number == 1
 			p.key = "aquilaris_%d" % int(sunken)
 			p.sky_top = Color(0.20, 0.38, 0.58) if sunken else Color(0.16, 0.58, 0.94)
 			p.sky_horizon = Color(0.42, 0.46, 0.60) if sunken else Color(0.72, 0.92, 0.96)
 			p.ground_horizon = Color(0.32, 0.44, 0.56) if sunken else Color(0.40, 0.80, 0.84)
 			p.ground_bottom = Color(0.20, 0.32, 0.44) if sunken else Color(0.24, 0.54, 0.62)
-			p.sky_energy = 1.0 if sunken else 1.38
-			p.sun_color = Color(0.80, 0.88, 0.98) if sunken else Color(1.0, 0.96, 0.84)
-			p.sun_energy = 1.08 if sunken else 2.25
-			p.ambient_energy = 0.88 if sunken else 0.98
-			p.exposure = 1.08 if sunken else 1.15
+			p.sky_energy = 1.18 if sunken else 1.26
+			p.sun_color = Color(0.84, 0.92, 1.0) if sunken else Color(1.0, 0.96, 0.86)
+			p.sun_energy = 1.38 if sunken else 1.80
+			p.ambient_energy = 1.18 if sunken else 0.98
+			p.exposure = 1.10 if sunken else 1.06
 			p.fog_color = Color(0.36, 0.44, 0.58) if sunken else Color(-1, 0, 0)
 			p.haze_color = Color(0.48, 0.82, 0.90)
 			p.haze_density = 0.00018
 			p.fog_curve = 1.32
 			p.aerial = 0.42
 			p.scatter = 0.18
-			p.lut_shadow = Color(0.86, 1.00, 1.10)
-			p.lut_mid = Color(0.96, 1.02, 1.03)
-			p.lut_high = Color(1.05, 1.02, 0.95)
-			p.lut_sat = 1.12
-			p.lut_contrast = 1.05
+			p.lut_shadow = Color(0.96, 1.06, 1.12) if sunken else Color(0.88, 1.00, 1.08)
+			p.lut_mid = Color(0.98, 1.03, 1.04) if sunken else Color(0.96, 1.01, 1.03)
+			p.lut_high = Color(1.03, 1.01, 0.97)
+			p.lut_sat = 1.08
+			p.lut_contrast = 1.00 if sunken else 1.02
 		3: # Ord Ibanna (rust-amber gas-giant sunset & warm mauve cloud decks)
 			p.key = "ord_ibanna"
 			p.sky_top = Color(0.40, 0.28, 0.40)
@@ -187,18 +194,20 @@ static func _planet_profile(planet: int, number: int) -> Dictionary:
 			p.ground_horizon = Color(0.70, 0.48, 0.40)
 			p.ground_bottom = Color(0.46, 0.30, 0.26)
 			p.sun_color = Color(1.0, 0.82, 0.66)
-			p.sun_energy = 1.28
-			p.ambient_energy = 0.88
-			p.exposure = 1.10
+			p.sun_energy = 1.32
+			p.ambient_energy = 0.96
+			p.exposure = 1.06
+			p.ae_max = 128.0
+			p.amb_floor = 0.62
 			p.fog_color = Color(0.70, 0.52, 0.50)
 			p.fog_curve = 1.35
 			p.aerial = 0.34
 			p.scatter = 0.24
-			p.lut_shadow = Color(1.02, 0.90, 0.98)
-			p.lut_mid = Color(1.05, 0.96, 0.92)
-			p.lut_high = Color(1.08, 0.99, 0.88)
-			p.lut_sat = 1.08
-			p.lut_contrast = 1.05
+			p.lut_shadow = Color(1.02, 0.92, 0.98)
+			p.lut_mid = Color(1.04, 0.96, 0.92)
+			p.lut_high = Color(1.06, 0.98, 0.90)
+			p.lut_sat = 1.06
+			p.lut_contrast = 1.02
 		4: # Baroonda (tracks 0..2 start in emerald rainforest jungle and dynamically transition near volcano lava)
 			var init_volcano := 1.0 if number >= 3 else 0.0
 			return _baroonda_blended_profile(number, init_volcano)
@@ -210,58 +219,68 @@ static func _planet_profile(planet: int, number: int) -> Dictionary:
 			p.ground_horizon = Color(0.72, 0.36, 0.18)
 			p.ground_bottom = Color(0.46, 0.22, 0.12)
 			p.sun_color = Color(1.0, 0.76, 0.50)
-			p.sun_energy = 1.02 if mine else 1.26
+			p.sun_energy = 1.12 if mine else 1.34
 			p.sun_rot = Vector3(-36.0, 28.0, 0.0)
-			p.ambient_energy = 0.86
-			p.exposure = 1.12
+			p.ambient_energy = 0.96
+			p.exposure = 1.08
 			p.fog_color = Color(0.78, 0.34, 0.14)
 			p.fog_curve = 1.35
 			p.aerial = 0.26
 			p.scatter = 0.20
-			p.lut_shadow = Color(1.06, 0.91, 0.82)
-			p.lut_mid = Color(1.08, 0.95, 0.84)
-			p.lut_high = Color(1.10, 0.98, 0.86)
-			p.lut_sat = 1.08
-			p.lut_contrast = 1.06
-		6: # Oovo IV (stark cold asteroid prison, steel-blue shadow contrast)
+			p.lut_shadow = Color(1.05, 0.93, 0.86)
+			p.lut_mid = Color(1.06, 0.96, 0.87)
+			p.lut_high = Color(1.06, 0.98, 0.89)
+			p.lut_sat = 1.06
+			p.lut_contrast = 1.02
+		6: # Oovo IV (stark cold asteroid prison, controlled dark shadows)
 			p.key = "oovo_iv"
-			p.sky_top = Color(0.16, 0.24, 0.38)
-			p.sky_horizon = Color(0.42, 0.50, 0.64)
-			p.ground_horizon = Color(0.36, 0.40, 0.50)
-			p.ground_bottom = Color(0.22, 0.26, 0.34)
+			p.sky_top = Color(0.14, 0.20, 0.34)
+			p.sky_horizon = Color(0.38, 0.46, 0.60)
+			p.ground_horizon = Color(0.32, 0.36, 0.46)
+			p.ground_bottom = Color(0.18, 0.22, 0.30)
+			p.sky_energy = 0.92
 			p.sun_color = Color(0.88, 0.94, 1.0)
-			p.sun_energy = 1.26
-			p.ambient_energy = 0.86
-			p.exposure = 1.12
+			p.sun_energy = 1.12
+			p.ambient_energy = 0.72
+			p.exposure = 0.96
+			p.ae_min = 84.0
+			p.ae_max = 118.0
+			p.ae_scale = 0.30
+			p.amb_floor = 0.50
 			p.haze_color = Color(0.24, 0.32, 0.44)
 			p.haze_density = 0.00018
 			p.aerial = 0.24
 			p.scatter = 0.14
-			p.lut_shadow = Color(0.88, 0.95, 1.10)
-			p.lut_mid = Color(0.96, 0.99, 1.04)
-			p.lut_high = Color(1.00, 1.02, 1.05)
-			p.lut_sat = 1.05
-			p.lut_contrast = 1.08
+			p.lut_shadow = Color(0.92, 0.97, 1.08)
+			p.lut_mid = Color(0.97, 0.99, 1.03)
+			p.lut_high = Color(1.00, 1.02, 1.04)
+			p.lut_sat = 1.04
+			p.lut_contrast = 1.02
 		7: # Malastare (emerald-indigo methane twilight forests & stadium floodlights)
 			p.key = "malastare"
-			p.sky_top = Color(0.18, 0.34, 0.46)
-			p.sky_horizon = Color(0.42, 0.64, 0.64)
-			p.ground_horizon = Color(0.36, 0.52, 0.50)
-			p.ground_bottom = Color(0.22, 0.34, 0.36)
+			p.sky_top = Color(0.12, 0.24, 0.36)
+			p.sky_horizon = Color(0.30, 0.48, 0.50)
+			p.ground_horizon = Color(0.24, 0.38, 0.38)
+			p.ground_bottom = Color(0.14, 0.24, 0.26)
+			p.sky_energy = 0.82
 			p.sun_color = Color(0.84, 0.98, 0.90)
-			p.sun_energy = 1.16
+			p.sun_energy = 0.88
 			p.sun_rot = Vector3(-34.0, -32.0, 0.0)
-			p.ambient_energy = 0.88
-			p.exposure = 1.14
-			p.haze_color = Color(0.24, 0.44, 0.46)
+			p.ambient_energy = 0.54
+			p.exposure = 0.90
+			p.ae_min = 84.0
+			p.ae_max = 110.0
+			p.ae_scale = 0.29
+			p.amb_floor = 0.44
+			p.haze_color = Color(0.20, 0.36, 0.38)
 			p.haze_density = 0.00022
 			p.aerial = 0.32
 			p.scatter = 0.16
-			p.lut_shadow = Color(0.90, 0.99, 1.08)
-			p.lut_mid = Color(0.97, 1.03, 1.00)
-			p.lut_high = Color(1.03, 1.04, 0.95)
-			p.lut_sat = 1.10
-			p.lut_contrast = 1.06
+			p.lut_shadow = Color(0.92, 1.00, 1.07)
+			p.lut_mid = Color(0.97, 1.02, 1.00)
+			p.lut_high = Color(1.02, 1.03, 0.96)
+			p.lut_sat = 1.07
+			p.lut_contrast = 1.02
 	return p
 
 
@@ -272,13 +291,13 @@ static func _baroonda_blended_profile(number: int, blend: float) -> Dictionary:
 		ground_horizon = Color(0.56, 0.62, 0.40),
 		ground_bottom = Color(0.34, 0.40, 0.24),
 		sun_color = Color(0.96, 1.0, 0.82),
-		sun_energy = 1.06 if number == 1 else 1.90,
-		ambient_energy = 0.90 if number == 1 else 0.95,
+		sun_energy = 1.12 if number == 1 else 1.72,
+		ambient_energy = 0.95 if number == 1 else 0.96,
 		fog_color = Color(0.56, 0.66, 0.58) if number == 1 else Color(0.76, 0.82, 0.68),
 		haze_color = Color(0.64, 0.72, 0.58),
-		lut_shadow = Color(0.92, 1.03, 0.94),
-		lut_mid = Color(1.00, 1.03, 0.94),
-		lut_high = Color(1.06, 1.02, 0.88),
+		lut_shadow = Color(0.93, 1.02, 0.95),
+		lut_mid = Color(1.00, 1.02, 0.95),
+		lut_high = Color(1.04, 1.01, 0.91),
 	}
 	var v := {
 		sky_top = Color(0.36, 0.20, 0.16),
@@ -286,13 +305,13 @@ static func _baroonda_blended_profile(number: int, blend: float) -> Dictionary:
 		ground_horizon = Color(0.60, 0.32, 0.18),
 		ground_bottom = Color(0.38, 0.20, 0.14),
 		sun_color = Color(1.0, 0.68, 0.42),
-		sun_energy = 1.28,
-		ambient_energy = 0.86,
+		sun_energy = 1.30,
+		ambient_energy = 0.94,
 		fog_color = Color(0.46, 0.24, 0.14),
 		haze_color = Color(0.48, 0.24, 0.16),
-		lut_shadow = Color(1.06, 0.90, 0.84),
-		lut_mid = Color(1.08, 0.95, 0.84),
-		lut_high = Color(1.12, 0.96, 0.80),
+		lut_shadow = Color(1.05, 0.92, 0.86),
+		lut_mid = Color(1.06, 0.96, 0.87),
+		lut_high = Color(1.08, 0.96, 0.84),
 	}
 	var t := clampf(blend, 0.0, 1.0)
 	var step_idx := clampi(int(round(t * 4.0)), 0, 4)
@@ -303,14 +322,14 @@ static func _baroonda_blended_profile(number: int, blend: float) -> Dictionary:
 		sky_horizon = (j.sky_horizon as Color).lerp(v.sky_horizon, t),
 		ground_horizon = (j.ground_horizon as Color).lerp(v.ground_horizon, t),
 		ground_bottom = (j.ground_bottom as Color).lerp(v.ground_bottom, t),
-		sky_energy = 1.0 if number == 1 else lerpf(1.25, 1.0, t),
+		sky_energy = 1.0 if number == 1 else lerpf(1.22, 1.0, t),
 		sun_color = (j.sun_color as Color).lerp(v.sun_color, t),
 		sun_energy = lerpf(float(j.sun_energy), float(v.sun_energy), t),
 		sun_rot = Vector3(-38.0, 35.0, 0.0),
 		sun2_color = Color(1.0, 0.85, 0.66),
 		sun2_energy = 0.0,
 		ambient_energy = lerpf(float(j.ambient_energy), float(v.ambient_energy), t),
-		exposure = 1.08 if number == 1 else lerpf(1.13, 1.08, t),
+		exposure = 1.06 if number == 1 else lerpf(1.07, 1.04, t),
 		fog_color = (j.fog_color as Color).lerp(v.fog_color, t),
 		haze_color = (j.haze_color as Color).lerp(v.haze_color, t),
 		haze_density = 0.00024,
@@ -320,8 +339,8 @@ static func _baroonda_blended_profile(number: int, blend: float) -> Dictionary:
 		lut_shadow = (j.lut_shadow as Color).lerp(v.lut_shadow, st),
 		lut_mid = (j.lut_mid as Color).lerp(v.lut_mid, st),
 		lut_high = (j.lut_high as Color).lerp(v.lut_high, st),
-		lut_sat = 1.10,
-		lut_contrast = 1.07,
+		lut_sat = 1.07,
+		lut_contrast = 1.03,
 	}
 
 
@@ -462,7 +481,8 @@ static func build(root: Node3D, with_ground := true, planet := -1, number := 0) 
 	# cliff shadow faces never crush to black while sunlit areas still get crisp shadow contrast.
 	var amb_base: Color = (prof.sky_horizon as Color).lerp(prof.sky_top as Color, 0.25)
 	var amb_lum := maxf(amb_base.get_luminance(), 0.01)
-	var amb_fill := amb_base * (0.78 / amb_lum) if amb_lum < 0.78 else amb_base
+	var amb_floor := float(prof.get("amb_floor", 0.72))
+	var amb_fill := amb_base * (amb_floor / amb_lum) if amb_lum < amb_floor else amb_base
 	env.ambient_light_color = Color(clampf(amb_fill.r, 0.0, 1.0), clampf(amb_fill.g, 0.0, 1.0), clampf(amb_fill.b, 0.0, 1.0))
 	env.ambient_light_sky_contribution = 0.42
 	env.ambient_light_energy = prof.ambient_energy if not with_ground else 1.0
@@ -477,10 +497,10 @@ static func build(root: Node3D, with_ground := true, planet := -1, number := 0) 
 	env.glow_enabled = true
 	env.glow_normalized = false
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN
-	env.glow_intensity = 0.65
+	env.glow_intensity = 0.72
 	env.glow_strength = 0.95
 	env.glow_bloom = 0.0
-	env.glow_hdr_threshold = 1.45
+	env.glow_hdr_threshold = 1.35
 	env.glow_hdr_scale = 2.0
 	env.glow_hdr_luminance_cap = 8.0
 	env.set_glow_level(0, 0.35)
@@ -521,6 +541,15 @@ static func build(root: Node3D, with_ground := true, planet := -1, number := 0) 
 	var we := WorldEnvironment.new()
 	we.name = "SceneryEnv"
 	we.environment = env
+	if not with_ground:
+		var cam_attr := CameraAttributesPractical.new()
+		cam_attr.exposure_multiplier = 1.0
+		cam_attr.auto_exposure_enabled = true
+		cam_attr.auto_exposure_scale = float(prof.get("ae_scale", 0.33))
+		cam_attr.auto_exposure_speed = 0.82
+		cam_attr.auto_exposure_min_sensitivity = float(prof.get("ae_min", 82.0))
+		cam_attr.auto_exposure_max_sensitivity = float(prof.get("ae_max", 140.0))
+		we.camera_attributes = cam_attr
 	root.add_child(we)
 
 	var sun := DirectionalLight3D.new()

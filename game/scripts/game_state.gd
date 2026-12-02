@@ -75,6 +75,8 @@ var demo_seen := false         # swrObjJdge_demoHudCycled: input may skip demo r
 # Online match setup, shared by the lobby and the race scene.
 const MP_PREFS := "user://mp_prefs.json"
 const MP_LEVEL_SPEED := [490, 530, 570, 610, 650, 650]
+const MP_STATS_BALANCED := "balanced"
+const MP_STATS_IDENTICAL := "identical"
 
 var mp_display_name := ""
 var mp_lobby_name := ""
@@ -89,8 +91,11 @@ var online_seed := 0
 var online_roster: Array[Dictionary] = []    # immutable match roster, peer id identifies humans
 var online_bots := true
 var online_upgrade_level := 3
+var online_stats_mode := MP_STATS_BALANCED
+var online_base_pilot := 0
 var online_player_names: Dictionary = {}
 var online_all_unlocked := false
+var _mp_avg_cache: Dictionary = {}
 
 var hangar: Dictionary
 var upgrades: Array
@@ -300,21 +305,81 @@ func ai_stats_for(opponent_pilot: int, player_pilot: int, lv := levels, hp := he
 	return s
 
 
-## Multiplayer fair-play stats: cosmetic pods with identical racing performance
-## (Anakin baseline + uniform host upgrade level 0..5, preserving only visual hover height).
-func mp_stats_for(pilot_id: int, upgrade_level: int) -> PodStats:
+func _mp_average_stats(upgrade_level: int) -> PodStats:
+	var lv := clampi(upgrade_level, 0, 5)
+	if _mp_avg_cache.has(lv):
+		return _mp_avg_cache[lv] as PodStats
+	var lvs := PackedByteArray([lv, lv, lv, lv, lv, lv, lv])
+	var hps := PackedByteArray([255, 255, 255, 255, 255, 255, 255])
+	var avg := PodStats.new()
+	var fields := ["traction", "turn_response", "max_turn_rate", "acceleration", "max_speed",
+			"air_brake", "deceleration", "boost_thrust", "heat_rate", "cool_rate",
+			"hover_height", "repair_rate", "bump_mass", "damage_immunity", "intersect_radius"]
+	var sums := {}
+	for f: String in fields:
+		sums[f] = 0.0
+	var count := 0
+	for i in PodStats.all().size():
+		if PodStats.by_id(i).racer_name.is_empty():
+			continue
+		var st := stats_for(i, lvs, hps)
+		for f: String in fields:
+			sums[f] += float(st.get(f))
+		count += 1
+	if count > 0:
+		for f: String in fields:
+			avg.set(f, float(sums[f]) / float(count))
+	_mp_avg_cache[lv] = avg
+	return avg
+
+
+## Multiplayer stats across two host-selected modes:
+## - "balanced" (default): average speed triad (max_speed, acceleration, boost_thrust) and collision
+##   baseline across all 23 racers at the lobby upgrade level, equalized boost duty cycle while
+##   keeping each pod's burn duration, and full un-damped pod-own handling & repair_rate.
+## - "identical" (Fairplay): all pods clone the selected base_pilot at the lobby upgrade level.
+func mp_stats_for(pilot_id: int, upgrade_level: int, stats_mode := "", base_pilot_id := -1) -> PodStats:
+	var mode := stats_mode if not stats_mode.is_empty() else online_stats_mode
 	var lv := clampi(upgrade_level, 0, 5)
 	var lvs := PackedByteArray([lv, lv, lv, lv, lv, lv, lv])
 	var hps := PackedByteArray([255, 255, 255, 255, 255, 255, 255])
-	var s := stats_for(0, lvs, hps)
 	var own := PodStats.by_id(pilot_id)
+	if mode == MP_STATS_IDENTICAL:
+		var bp := clampi(base_pilot_id if base_pilot_id >= 0 else online_base_pilot, 0, 22)
+		var s := stats_for(bp, lvs, hps)
+		s.racer_name = own.racer_name
+		s.hover_height = own.hover_height
+		return s
+	var avg := _mp_average_stats(lv)
+	var s := stats_for(pilot_id, lvs, hps)
 	s.racer_name = own.racer_name
 	s.hover_height = own.hover_height
+	s.max_speed = avg.max_speed
+	s.acceleration = avg.acceleration
+	s.boost_thrust = avg.boost_thrust
+	s.bump_mass = avg.bump_mass
+	s.damage_immunity = avg.damage_immunity
+	s.intersect_radius = avg.intersect_radius
+	var target_ratio := avg.cool_rate / maxf(avg.heat_rate, 0.01)
+	s.cool_rate = clampf(s.heat_rate * target_ratio, UPGRADE_LIMIT[5][0], UPGRADE_LIMIT[5][1])
 	return s
 
 
-static func mp_upgrade_speed_kmh(upgrade_level: int) -> int:
-	return MP_LEVEL_SPEED[clampi(upgrade_level, 0, MP_LEVEL_SPEED.size() - 1)]
+func mp_upgrade_speed_kmh(upgrade_level: int, stats_mode := "", base_pilot_id := -1) -> int:
+	if PodStats.all().is_empty():
+		return MP_LEVEL_SPEED[clampi(upgrade_level, 0, MP_LEVEL_SPEED.size() - 1)]
+	return roundi(mp_stats_for(0, upgrade_level, stats_mode, base_pilot_id).max_speed)
+
+
+func mp_short_pilot_name(pilot_id: int) -> String:
+	var clean_id := clampi(base_pilot(pilot_id), 0, 22)
+	var nm := ""
+	if clean_id < pods.size():
+		nm = String(pods[clean_id].get("name", ""))
+	if nm.is_empty():
+		nm = PodStats.by_id(clean_id).racer_name.split(" ")[0]
+	nm = nm.replace("\"", "").replace("'", "").strip_edges()
+	return nm if not nm.is_empty() else "Anakin"
 
 
 func load_mp_prefs() -> void:
@@ -605,8 +670,10 @@ func tournament_result(place: int, total_damage: float) -> int:
 	return won
 
 
-## User-requested ram bounty: results can reopen after the unlock movie, so pay it once.
+## User-requested Hardcore bounty: results can reopen after the unlock movie, so pay it once.
 func award_race_bonus() -> int:
+	if bool(last_result.get("online", false)) or not bool(last_result.get("hardcore", false)):
+		return 0
 	var bonus := clampi(int(last_result.get("ram_bonus", 0)), 0, 1200)
 	if bool(last_result.get("ram_bonus_paid", false)):
 		return bonus

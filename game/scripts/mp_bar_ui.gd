@@ -429,14 +429,17 @@ func _rebuild_items() -> void:
 			if host:
 				var kickable := _selected_kick_peer_id() != ""
 				_add_item("btn_kick", Rect2(204, 322, 114, 22), "btn_small", kickable)
-			_add_item("opt_public", Rect2(356, 136, 246, 24), "check", host)
-			_add_item("opt_upgrade", Rect2(356, 166, 246, 24), "stepper", host)
-			_add_item("opt_laps", Rect2(356, 210, 246, 24), "stepper", host)
-			_add_item("opt_bots", Rect2(356, 238, 246, 24), "check", host)
+			_add_item("opt_public", Rect2(356, 133, 246, 24), "check", host)
+			_add_item("opt_upgrade", Rect2(356, 158, 246, 24), "stepper", host)
+			var balanced := mp == null or String(mp.settings.get("stats_mode", GameState.MP_STATS_BALANCED)) != GameState.MP_STATS_IDENTICAL
+			_add_item("opt_stats_mode", Rect2(356, 183, 246, 24), "stepper", host)
+			_add_item("opt_base_pod", Rect2(356, 208, 246, 24), "stepper", host and not balanced)
+			_add_item("opt_laps", Rect2(356, 233, 246, 24), "stepper", host)
+			_add_item("opt_bots", Rect2(356, 258, 246, 24), "check", host)
 			var bots_on := mp != null and bool(mp.settings.get("bots", true))
-			_add_item("opt_ai_speed", Rect2(356, 266, 246, 24), "stepper", host and bots_on)
-			_add_item("opt_hardcore", Rect2(356, 294, 246, 24), "check", host)
-			_add_item("opt_mirror", Rect2(356, 322, 246, 24), "check", host)
+			_add_item("opt_ai_speed", Rect2(356, 283, 246, 24), "stepper", host and bots_on)
+			_add_item("opt_hardcore", Rect2(356, 308, 246, 24), "check", host)
+			_add_item("opt_mirror", Rect2(356, 333, 246, 24), "check", host)
 			_add_item("btn_back", RECT_BACK, "btn_back", true)
 			var can_solo: bool = host and mp != null and mp.members.size() == 1 and bots_on
 			if can_solo:
@@ -572,6 +575,14 @@ func _step_item(id: String, d: int) -> void:
 				sound.emit(0x58)
 			else:
 				sound.emit(0x4b)
+		"opt_stats_mode":
+			var cur_m := String(mp.settings.get("stats_mode", GameState.MP_STATS_BALANCED))
+			mp.set_setting("stats_mode", GameState.MP_STATS_IDENTICAL if cur_m != GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED)
+			sound.emit(0x58)
+		"opt_base_pod":
+			var bp := wrapi(int(mp.settings.get("base_pilot", 0)) + d, 0, 23)
+			mp.set_setting("base_pilot", bp)
+			sound.emit(0x58)
 		"opt_laps":
 			mp.set_setting("laps", wrapi(int(mp.settings.laps) - 1 + d, 0, 5) + 1)
 			sound.emit(0x58)
@@ -658,7 +669,7 @@ func _activate_item(id: String) -> void:
 			sound.emit(0x54)
 			if mp:
 				mp.set_setting("mirror", not bool(mp.settings.mirror))
-		"opt_upgrade", "opt_laps", "opt_ai_speed":
+		"opt_upgrade", "opt_stats_mode", "opt_base_pod", "opt_laps", "opt_ai_speed":
 			_step_item(id, 1)
 		"btn_solo":
 			sound.emit(0x54)
@@ -1005,6 +1016,8 @@ func _draw_browser(k: Vector2) -> void:
 			var lv := clampi(int(s.get("upgrade_level", 3)), 0, 5)
 			var laps := clampi(int(s.get("laps", 3)), 1, 5)
 			var tags := "%s%d / %d%s" % [Ui320.own("LV.", "ST."), lv, laps, Ui320.own("L", "R")]
+			if String(s.get("stats_mode", GameState.MP_STATS_BALANCED)) == GameState.MP_STATS_IDENTICAL:
+				tags += " / FP"
 			if bool(s.get("hardcore", false)):
 				tags += " / HC"
 			if bool(s.get("mirror", false)):
@@ -1085,23 +1098,29 @@ func _draw_lobby(k: Vector2) -> void:
 
 	# Right Panel: Host Race Options
 	_draw_frame_panel(Rect2(338, 96, 282, 280), k)
-	_text640(358, 116, "~s" + Ui320.own("LOBBY OPTIONS", "LOBBY-OPTIONEN"), C_ORANGE, 4, k)
-	draw_line(Vector2(356, 132) * k, Vector2(602, 132) * k, Color(C_TEXT, 0.45), maxf(1.0, k.x))
+	_text640(358, 114, "~s" + Ui320.own("LOBBY OPTIONS", "LOBBY-OPTIONEN"), C_ORANGE, 4, k)
+	draw_line(Vector2(356, 129) * k, Vector2(602, 129) * k, Color(C_TEXT, 0.45), maxf(1.0, k.x))
 
 	var s: Dictionary = mp.settings
 	var lv := clampi(int(s.upgrade_level), 0, 5)
-	var kmh := GameState.mp_upgrade_speed_kmh(lv)
-	_draw_checkbox_row("opt_public", Rect2(356, 136, 246, 24), Ui320.own("Public", "Öffentlich"), mp.is_public, host, k)
-	_draw_stepper_row("opt_upgrade", Rect2(356, 166, 246, 24), "Upgrade", "%s%d (%d)" % [Ui320.own("Lv.", "St."), lv, kmh], host, k)
-	_text640(384, 196, "~s" + Ui320.own("Equal Pod Stats (Fairplay)", "Gleiche Pod-Werte (Fairplay)"), C_DIM, 4, k)
-	_draw_stepper_row("opt_laps", Rect2(356, 210, 246, 24), _plain("M414"), str(int(s.laps)), host, k)
+	var mode := String(s.get("stats_mode", GameState.MP_STATS_BALANCED))
+	var is_fairplay := mode == GameState.MP_STATS_IDENTICAL
+	var base_p := clampi(int(s.get("base_pilot", 0)), 0, 22)
+	var kmh := GameState.mp_upgrade_speed_kmh(lv, mode, base_p)
+	_draw_checkbox_row("opt_public", Rect2(356, 133, 246, 24), Ui320.own("Public", "Öffentlich"), mp.is_public, host, k)
+	_draw_stepper_row("opt_upgrade", Rect2(356, 158, 246, 24), "Upgrade", "%s%d (%d)" % [Ui320.own("Lv.", "St."), lv, kmh], host, k)
+	var mode_str := "Fairplay" if is_fairplay else Ui320.own("Balanced", "Ausgegl.")
+	_draw_stepper_row("opt_stats_mode", Rect2(356, 183, 246, 24), Ui320.own("Pod Stats", "Pod-Werte"), mode_str, host, k)
+	var base_str := _fit_text(GameState.mp_short_pilot_name(base_p), 80.0, 4) if is_fairplay else _fit_text(Ui320.own("Pod-Own", "Pod-Eigen"), 80.0, 4)
+	_draw_stepper_row("opt_base_pod", Rect2(356, 208, 246, 24), Ui320.own("Base Pod", "Basis-Pod"), base_str, host and is_fairplay, k)
+	_draw_stepper_row("opt_laps", Rect2(356, 233, 246, 24), _plain("M414"), str(int(s.laps)), host, k)
 	var bots_on := bool(s.bots)
-	_draw_checkbox_row("opt_bots", Rect2(356, 238, 246, 24), Ui320.own("AI Racers", "KI-Gegner"), bots_on, host, k, Ui320.own("MAX 12", "BIS 12") if bots_on else "")
+	_draw_checkbox_row("opt_bots", Rect2(356, 258, 246, 24), Ui320.own("AI Racers", "KI-Gegner"), bots_on, host, k, Ui320.own("MAX 12", "BIS 12") if bots_on else "")
 	var spd_txt := _plain("T%d" % (219 + clampi(int(s.ai_speed), 0, 2)))
-	_draw_stepper_row("opt_ai_speed", Rect2(356, 266, 246, 24), Ui320.own("AI Speed", "KI-Tempo"), spd_txt, host and bots_on, k)
-	_draw_checkbox_row("opt_hardcore", Rect2(356, 294, 246, 24), "Hardcore", bool(s.hardcore), host, k)
+	_draw_stepper_row("opt_ai_speed", Rect2(356, 283, 246, 24), Ui320.own("AI Speed", "KI-Tempo"), spd_txt, host and bots_on, k)
+	_draw_checkbox_row("opt_hardcore", Rect2(356, 308, 246, 24), "Hardcore", bool(s.hardcore), host, k)
 	var mirror_lbl := _plain("T655").trim_suffix(":").strip_edges()
-	_draw_checkbox_row("opt_mirror", Rect2(356, 322, 246, 24), mirror_lbl, bool(s.mirror), host, k)
+	_draw_checkbox_row("opt_mirror", Rect2(356, 333, 246, 24), mirror_lbl, bool(s.mirror), host, k)
 
 	# Bottom Actions + Countdown Banner
 	if mp.ready_countdown >= 0.0:

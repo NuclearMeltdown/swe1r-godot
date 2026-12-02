@@ -32,6 +32,10 @@ OnlineSession="*res://scripts/online_session.gd"
 window/size/viewport_width=1600
 window/size/viewport_height=900
 
+[physics]
+
+common/physics_ticks_per_second=30
+
 [rendering]
 
 anti_aliasing/quality/msaa_3d=2
@@ -55,4 +59,8 @@ n64_light_col={
 n64_ambient={
 "type": "vec3",
 "value": Vector3(0.4, 0.4, 0.4)
+}
+n64_tex_filter={
+"type": "int",
+"value": 2
 }

@@ -19,7 +19,8 @@ class Player extends PodController:
 		i.taunt = Input.is_action_just_pressed("taunt")
 		i.slide = Input.is_action_pressed("slide")
 		i.nose_down = Input.is_action_pressed("nose_down")
-		i.roll = int(Input.is_action_pressed("roll_right")) - int(Input.is_action_pressed("roll_left"))
+		var roll_ax := Input.get_axis("roll_left", "roll_right")
+		i.roll = 1 if roll_ax > 0.35 else (-1 if roll_ax < -0.35 else 0)
 		# Keyboard/pad control types take the stick's Y axis unscaled; pulling back to -1
 		# cuts the fall step to 10 % (glide).
 		i.pitch = Input.get_action_strength("nose_down") - Input.get_action_strength("nose_up")
@@ -49,7 +50,7 @@ class Autopilot extends PodController:
 			if _own == null or _own.point().distance_to(p) > 400.0:
 				_own = pod.cursor.copy()
 				_own.sel = branch
-			_own.advance(p, pod.position_prev, 1.0 / 60.0)
+			_own.advance(p, pod.position_prev, 1.0 / Pod.FRAME_RATE)
 			if cached_pts.size() >= 2:
 				var step_m := Racer.STEP * Pod.UNIT
 				var idx_t := clampi(pts_offset + int(ahead / step_m), 1, cached_pts.size() - 1)
@@ -190,10 +191,15 @@ class Racer extends Autopilot:
 	var _start_mode := 0                 # 1 timed start-boost, 0 normal GO launch, -1 anxious early press
 	var _start_delay := 0.06             # s inside start_window before pressing throttle
 	var _start_win_t := 0.0              # elapsed s since start_window opened
+	var _race_t := 0.0                   # elapsed s since launch (guards start-grid aggression)
 	var _flame_taps := 0                 # queued double-tap taunt ticks for Sebulba AI flamejet
 	var _flame_gap := 0                  # tick gap between taunt taps
 	var _fork_choices: Dictionary = {}   # fork node -> chosen branch for current lap
 	var _last_lap_comp := 0.0
+	var _stuck_t := 0.0                  # continuous low-progress live timer for stuck recovery
+	var _stuck_pos := Vector3.ZERO       # position sample for net displacement check
+	var _stuck_sample_t := 0.0
+	var _on_cliff := false               # centerline has floor ahead while flanks drop off
 	var _plan_pts := PackedVector3Array()
 	var _plan_age := 0
 	var _plan_brake := false
@@ -248,15 +254,36 @@ class Racer extends Autopilot:
 
 	func read(pod: Pod) -> PodInput:
 		# Grid countdown: wait for the real start_window to nail player-like start boosts.
+		if pod.locked or pod.dead or pod.out or pod.finished:
+			if pod.locked:
+				_race_t = 0.0
+			_stuck_t = 0.0
+			_stuck_sample_t = 0.0
+			_stuck_pos = pod.global_position
 		if pod.locked:
 			var start_inp := PodInput.new()
 			if pod.start_window:
-				_start_win_t += 1.0 / 60.0
+				_start_win_t += 1.0 / Pod.FRAME_RATE
 				if _start_mode == 1 and _start_win_t >= _start_delay:
 					start_inp.throttle = 1.0
-			elif _start_mode == -1 and not pod.start_tried and randf() < 0.03:
+			elif _start_mode == -1 and not pod.start_tried and randf() < 0.05:
 				start_inp.throttle = 1.0
 			return start_inp
+		_race_t += 1.0 / Pod.FRAME_RATE
+		if not pod.dead and not pod.out and not pod.finished and _race_t > 3.5:
+			_stuck_sample_t += 1.0 / Pod.FRAME_RATE
+			if _stuck_sample_t >= 0.5:
+				var moved := pod.global_position.distance_to(_stuck_pos) / Pod.UNIT
+				_stuck_pos = pod.global_position
+				_stuck_sample_t = 0.0
+				if moved < 25.0:
+					_stuck_t = minf(_stuck_t + 0.5, 4.0)
+				else:
+					_stuck_t = maxf(0.0, _stuck_t - 1.0)
+		else:
+			_stuck_t = 0.0
+			_stuck_sample_t = 0.0
+			_stuck_pos = pod.global_position
 		var worst := 0.0
 		var burning := false
 		var active_repair := false
@@ -283,20 +310,20 @@ class Racer extends Autopilot:
 				_update_fork_choice(pod, worst, burning)
 		var v := pod.speed_value
 		_frame += 1
-		var replan := pod.cursor != null and _own != null and (_plan_pts.is_empty() or _frame % 3 == 0)
+		var replan := pod.cursor != null and _own != null and (_plan_pts.is_empty() or _frame % 2 == 0)
 		if replan:
 			var horizon := clampf(v * 4.0, 300.0, 3000.0)
 			_plan_pts = _sample(pod, horizon)
 			_plan_age = 0
 		else:
 			_plan_age += 1
-		var lat_interval := 4 if v > 520.0 else 6
+		var lat_interval := 2 if v > 520.0 else 3
 		if avoid and _plan_pts.size() > 4 and _frame % lat_interval == 0:
-			_choose_lateral(pod, _plan_pts, worst, burning, float(lat_interval) / 60.0)
-		if _plan_pts.size() > 4 and _frame % 6 == 2:
+			_choose_lateral(pod, _plan_pts, worst, burning, float(lat_interval) / Pod.FRAME_RATE)
+		if _plan_pts.size() > 4 and _frame % 3 == 1:
 			_gap = _find_gap(pod, _plan_pts, v * 3.0)
 			_climb = _find_climb(_plan_pts)
-		var pts_off := int(roundf(float(_plan_age) * v / (60.0 * STEP)))
+		var pts_off := int(roundf(float(_plan_age) * v / (Pod.FRAME_RATE * STEP)))
 		var i := _steer_read(pod, _plan_pts, pts_off)
 		if pod.cursor == null or _own == null:
 			return i
@@ -311,6 +338,8 @@ class Racer extends Autopilot:
 			var dmg_scale := lerpf(1.0, 0.70, worst)
 			if burning:
 				dmg_scale *= 0.75
+			if _on_cliff:
+				dmg_scale *= 0.86
 			omega *= traction_scale * speed_scale * mode_scale * dmg_scale
 			# Far below a line that flies over the ground the pod drives its own way, whose bends the
 			# line does not show.
@@ -386,8 +415,8 @@ class Racer extends Autopilot:
 		var keep_boost := pod.boosting and safe_boost and not brake_now \
 				and pod.heat > (10.0 if leap else boost_heat) and _plan_keep_boost_ok
 		var corner_soon := lift or _plan_corner_soon
-		var want_aero := not corner_soon and not want_repair and not burning and not pod.on_lava \
-				and absf(i.steer) < (0.52 if leap else 0.40) \
+		var want_aero := (not corner_soon or (leap and _climb < v * 3.0)) and not want_repair \
+				and not burning and not pod.on_lava and absf(i.steer) < (0.52 if leap else 0.40) \
 				and (leap or pod.heat > boost_heat or v < pod.stats.max_speed * 0.95)
 		i.nose_down = want_aero
 		i.boost = i.nose_down and pod.boost_charge >= 1.0 \
@@ -398,11 +427,10 @@ class Racer extends Autopilot:
 		if not pod.airborne and not pod.boosting and not i.nose_down and not leap \
 				and absf(i.steer) > 0.72 and (brake_now or lift):
 			i.pitch = -0.65
-		# Human-like forward wall-collision reflex (30 Hz staggered with live odd-tick hold).
+		# Human-like forward wall-collision reflex (30 Hz active at physics rate).
 		if not pod.airborne and not jumping and v > 260.0 and pod.velocity_dir.length_squared() > 1.0:
-			if v > 420.0 or pod.boosting or _frame % 2 == 0:
-				_wall_reflex(pod, i, v)
-			elif _reflex_hit:
+			_wall_reflex(pod, i, v)
+			if _reflex_hit:
 				i.nose_down = false
 				i.boost = false
 				if pod.boosting:
@@ -434,7 +462,7 @@ class Racer extends Autopilot:
 			i.boost = false
 		return i
 
-	## Precomputes branch lengths and bends for every spline fork on track (cached statically).
+	## Precomputes branch lengths, bends, and elevation for every spline fork on track (cached statically).
 	static func _ensure_forks(track: Track) -> void:
 		if track == null or track.node_count <= 0:
 			return
@@ -452,32 +480,40 @@ class Racer extends Autopilot:
 			var s0: PackedInt32Array = tr0[0]
 			var l0: PackedFloat32Array = tr0[1]
 			var b0: PackedFloat32Array = tr0[2]
+			var y0: PackedFloat32Array = tr0[3]
 			var s1: PackedInt32Array = tr1[0]
 			var l1: PackedFloat32Array = tr1[1]
 			var b1: PackedFloat32Array = tr1[2]
+			var y1: PackedFloat32Array = tr1[3]
 			var len0 := l0[-1]
 			var len1 := l1[-1]
 			var bend0 := b0[-1]
 			var bend1 := b1[-1]
+			var avg_y0 := y0[-1] / float(maxi(s0.size(), 1))
+			var avg_y1 := y1[-1] / float(maxi(s1.size(), 1))
 			for idx0 in s0.size():
 				var idx1 := s1.find(s0[idx0])
 				if idx1 >= 0:
 					len0 = l0[idx0]
 					bend0 = b0[idx0]
+					avg_y0 = y0[idx0] / float(idx0 + 1)
 					len1 = l1[idx1]
 					bend1 = b1[idx1]
+					avg_y1 = y1[idx1] / float(idx1 + 1)
 					break
 			# Branch 0 is always the original game's main safe road; branch 1 is an alternate/shortcut.
 			var short_b := 1 if len1 < len0 * 0.985 else 0
 			var safe_b := 0
+			var high := 1 if avg_y1 > avg_y0 + 35.0 else (0 if avg_y0 > avg_y1 + 35.0 else -1)
 			var long_len := maxf(len0, len1)
 			var gain := (long_len - minf(len0, len1)) / maxf(long_len, 1.0)
-			_fork_info[f] = {short = short_b, safe = safe_b, gain = gain}
+			_fork_info[f] = {short = short_b, safe = safe_b, gain = gain, high = high}
 
 	static func _trace_branch(track: Track, fork_node: int, start_node: int) -> Array:
 		var seq := PackedInt32Array([start_node])
 		var lens := PackedFloat32Array([track.node_pos[fork_node].distance_to(track.node_pos[start_node])])
 		var bends := PackedFloat32Array([0.0])
+		var ys := PackedFloat32Array([track.node_pos[start_node].y])
 		var prev_node := fork_node
 		var cur := start_node
 		var seen := {fork_node: true, start_node: true}
@@ -493,10 +529,11 @@ class Racer extends Autopilot:
 			var ang := absf(Vector2(v0.x, v0.z).angle_to(Vector2(v1.x, v1.z)))
 			lens.append(lens[-1] + v1.length())
 			bends.append(bends[-1] + ang)
+			ys.append(ys[-1] + track.node_pos[nxt].y)
 			seq.append(nxt)
 			prev_node = cur
 			cur = nxt
-		return [seq, lens, bends]
+		return [seq, lens, bends, ys]
 
 	func _update_fork_choice(pod: Pod, worst: float, burning: bool) -> void:
 		var track := pod.track
@@ -519,6 +556,10 @@ class Racer extends Autopilot:
 		_own.sel = chosen
 
 	func pick_fork(pod: Pod, fork_node: int, worst: float = 0.0, burning: bool = false) -> int:
+		if pod != null and pod.track != null:
+			var fg_branch := pod.track.floodgate_open_branch(fork_node, pod.global_position / Pod.UNIT, pod.speed_value)
+			if fg_branch >= 0:
+				return fg_branch
 		_ensure_forks(pod.track)
 		var info: Variant = _fork_info.get(fork_node)
 		if info == null:
@@ -527,12 +568,14 @@ class Racer extends Autopilot:
 		var safe_b: int = info.safe
 		if short_b == safe_b:
 			return short_b
-		# Damaged or burning pods prioritize survival over risky shortcuts.
-		if burning or worst > (0.45 if pod.no_respawn else 0.65):
+		var prefer_high := short_b == int(info.get("high", -1))
+		# Damaged or burning pods prioritize survival over risky shortcuts (less restrictive for faster high roads).
+		var dmg_limit := 0.85 if prefer_high else (0.45 if pod.no_respawn else 0.65)
+		if burning or worst > dmg_limit:
 			return safe_b
 		if not _fork_choices.has(fork_node):
-			var desire := clampf(shortcut_pref * 0.65 + skill * 0.35 \
-					+ minf(float(info.gain) * 1.2, 0.25) - caution * 0.15, 0.05, 0.96)
+			var desire := clampf(0.84 + skill * 0.14 - caution * 0.04, 0.80, 0.98) if prefer_high \
+					else clampf(shortcut_pref * 0.65 + skill * 0.35 + minf(float(info.gain) * 1.2, 0.25) - caution * 0.15, 0.05, 0.96)
 			_fork_choices[fork_node] = short_b if randf() < desire else safe_b
 		return int(_fork_choices[fork_node])
 
@@ -633,7 +676,7 @@ class Racer extends Autopilot:
 	## Looks down the line with rays at pod height: keeps its lateral offset while the way is
 	## clear, else takes the nearest offset whose path (and the step out from the center) is free.
 	## Balances lore-driven ramming duels against wall-pinch & mass-ratio self-preservation.
-	func _choose_lateral(pod: Pod, pts: PackedVector3Array, worst: float = 0.0, burning: bool = false, step_dt: float = 6.0 / 60.0) -> void:
+	func _choose_lateral(pod: Pod, pts: PackedVector3Array, worst: float = 0.0, burning: bool = false, step_dt: float = 3.0 / Pod.FRAME_RATE) -> void:
 		var space := pod.get_world_3d().direct_space_state
 		var mask := pod.track.collision_mask_for(pod.collision_toggles)
 		var here := pod.global_position / Pod.UNIT
@@ -656,15 +699,25 @@ class Racer extends Autopilot:
 		var fwd := pts[idx[0]] - pts[0]
 		fwd = Vector3(fwd.x, 0.0, fwd.z).normalized()
 		var right := fwd.cross(Vector3.UP)
+		var ck_pts := PackedVector3Array()
+		ck_pts.resize(idx.size())
+		for m_i in idx.size():
+			ck_pts[m_i] = _ray_point(space, mask, pts[idx[m_i]], h, pod.ground_dist)
+		var center_floor := _has_floor(space, mask, ck_pts[0], pod.up)
+		var left_floor := _has_floor(space, mask, ck_pts[0] - right * 14.0, pod.up)
+		var right_floor := _has_floor(space, mask, ck_pts[0] + right * 14.0, pod.up)
+		var narrow_cliff := center_floor and (not left_floor or not right_floor)
+		var two_sided_cliff := center_floor and not left_floor and not right_floor
+		_on_cliff = narrow_cliff
 		var traffic: Array[float] = []
 		var dt := step_dt
 		_ram_t -= dt
 		_ram_roll -= dt
-		# Self-preserving ram gates: sound pod, not burning/boosting/airborne, clear straight, not just hit.
+		# Self-preserving ram gates: sound pod, not burning/boosting/airborne/on cliff, clear straight, not just hit.
 		var health_cap := lerpf(0.45, 0.25, caution) * (0.75 if pod.no_respawn else 1.0)
-		var can_ram := worst < health_cap and not burning and not pod.boosting and not pod.airborne \
-				and _limit > pod.speed_value * 1.55 and _hazard > pod.speed_value * 1.3 \
-				and pod.vibration < 0.20
+		var can_ram := _race_t >= 4.0 and not narrow_cliff and worst < health_cap and not burning \
+				and not pod.boosting and not pod.airborne and _limit > pod.speed_value * 1.55 \
+				and _hazard > pod.speed_value * 1.3 and pod.vibration < 0.20
 		if not can_ram:
 			_ram_t = 0.0
 		var ram_at := INF
@@ -676,8 +729,8 @@ class Racer extends Autopilot:
 			var ahead := rel.dot(fwd)
 			var side := rel.dot(right)
 			var rel_v := absf(pod.speed_value - o.speed_value)
-			# Sebulba AI uses his iconic flame vent when neck-and-neck on the right flank.
-			if pilot_id == 2 and _flame_taps == 0 and pod.flame_attack_cooldown <= 0.0 \
+			# Sebulba AI uses his iconic flame vent when neck-and-neck on the right flank (single-player only).
+			if pilot_id == 2 and not GameState.online and _race_t >= 4.0 and _flame_taps == 0 and pod.flame_attack_cooldown <= 0.0 \
 					and absf(ahead) < 18.0 and absf(side) < 28.0 and rel_v < 140.0 and randf() < 0.30:
 				_flame_taps = 2
 				_flame_gap = 0
@@ -698,10 +751,6 @@ class Racer extends Autopilot:
 			# Keep clear of side-by-side (-14..30) and slower pods ahead so racers don't collide accidentally.
 			if ahead > -14.0 and ahead < reach and (ahead < 30.0 or o.speed_value < pod.speed_value + 55.0):
 				traffic.append(side)
-		var ck_pts := PackedVector3Array()
-		ck_pts.resize(idx.size())
-		for m_i in idx.size():
-			ck_pts[m_i] = _ray_point(space, mask, pts[idx[m_i]], h, pod.ground_dist)
 		if ram_at != INF:
 			# Controlled lateral nudge toward rival rather than a suicidal full-width whip.
 			var off := clampf(clampf(ram_at, lateral - 7.0, lateral + 7.0), OFFSETS[-2], OFFSETS[-1])
@@ -718,12 +767,17 @@ class Racer extends Autopilot:
 		var own_free := INF
 		var found := false
 		var center := -1.0
-		for off: float in order:
+		var launch_grace := _race_t < 2.5
+		var clear_dist := 18.5 if launch_grace else 14.5
+		var candidates := order
+		if _stuck_t > 1.2:
+			candidates.append_array([-32.0, 32.0, -40.0, 40.0])
+		for off: float in candidates:
 			if cornering and absf(off) > 12.0 and found:
 				break
 			var clear := true
 			for x in traffic:
-				if absf(x - off) < 14.5:
+				if absf(x - off) < clear_dist:
 					clear = false
 			if not clear:
 				continue
@@ -740,10 +794,18 @@ class Racer extends Autopilot:
 			if free > best_free:
 				best_free = free
 				best = off
+		if not found and narrow_cliff:
+			if center < 0.0:
+				center = _path_free_cached(space, mask, pts, idx, ck_pts, here, 0.0, pod.up, half_w)
+			if center == INF:
+				best = 0.0
+				found = true
 		# Blocked on every offset and none much further free than its own: a face across the whole
 		# way (a step, a crest under the pod after a jump) that no sidestep gets round.
 		if not found and best_free < own_free + 20.0:
 			best = lateral
+		if two_sided_cliff:
+			best = clampf(best, -6.0, 6.0)
 		lateral = move_toward(lateral, best, 9.0) if own_free == INF else best
 		# A face on the line itself (a narrow ramp, a rock): the sidestep round it can cut close,
 		# so the pod passes it slow enough that a graze does not blow an engine.
@@ -755,6 +817,13 @@ class Racer extends Autopilot:
 		_dodge[0] = d
 		_dodge[1] = 4.0 * absf(lateral - (here - pts[0]).dot(right)) / (d * d)
 
+	static func _has_floor(space: PhysicsDirectSpaceState3D, mask: int, p: Vector3, up: Vector3) -> bool:
+		_ray_q.collision_mask = mask
+		_ray_q.from = (p + up * 14.0) * Pod.UNIT
+		_ray_q.to = (p - up * 28.0) * Pod.UNIT
+		var hit := space.intersect_ray(_ray_q)
+		return not hit.is_empty() and (hit.normal as Vector3).dot(up) > 0.35
+
 	static func _path_free_cached(space: PhysicsDirectSpaceState3D, mask: int, pts: PackedVector3Array,
 			idx: Array[int], ck_pts: PackedVector3Array, here: Vector3, off: float,
 			up := Vector3.UP, half_w := CLEAR) -> float:
@@ -765,6 +834,8 @@ class Racer extends Autopilot:
 			var c := ck_pts[m_i]
 			var r := (pts[k + 1] - pts[k]).cross(Vector3.UP).normalized()
 			var p := c + r * off
+			if absf(off) > 0.5 and _has_floor(space, mask, c, up) and not _has_floor(space, mask, p, up):
+				return free
 			if _blocked(space, mask, c, p + r * signf(off) * half_w, up) or _blocked(space, mask, from, p, up) \
 					or _blocked(space, mask, from + up * TOP, p + up * TOP, up) \
 					or _blocked(space, mask, from + r * half_w, p + r * half_w, up) \

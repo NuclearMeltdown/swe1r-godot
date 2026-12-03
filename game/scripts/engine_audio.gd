@@ -11,12 +11,16 @@ extends Node3D
 const GEAR_T := [0.0, 0.25, 0.5, 0.75, 1.0]       # 0x4c7a70
 const GEAR_P := [0.10, 0.18, 0.25, 0.25]          # 0x4c7a88: each gear's pitch pair, averaged
 const PLAYER_GAIN := 0.7                           # UpdateEngineSound passes 0.7
+const THROTTLE_GAIN := 0.68                        # tempered throttle layer so local idle/rev + packs stay clean
 const HEAR := 500.0                                # other pods: camera distance, units
 const OTHER_NEAR := 100.0                          # full-volume proximity for rival engines (chase cam offset)
 const OTHER_GAIN := 1.05                           # full solo duel presence; crowd_scale + limiters prevent start-grid clipping
 const NEAR := 10.0                                 # their PlaySpatialRange distances
 const FAR := 5000.0
 const SCRAPE_VOICES := 3                           # overlapping 0x3c pool for 0.50..0.75s native cadence
+const MAX_RIVAL_ENGINES := 4                       # nearest audible rivals played simultaneously
+const RIVAL_HYSTERESIS := 12.0                     # distance bonus for active rivals so #4/#5 do not chatter
+const RIVAL_FADE_RATE := 7.0                       # smooth gain fade rate when crossing the rival voice cap
 
 static var _ambient: Dictionary = {}
 static var _scrape_voice: AudioStreamPlayer3D      # most recently started scrape voice
@@ -24,9 +28,10 @@ static var _scrape_voices: Array[AudioStreamPlayer3D] = []
 static var _scrape_owners: Array = []
 static var _scrape_cd := 0.0                       # [0x50cb14] global 0.50..0.75s scrape cooldown
 static var _scrape_step_frame := -1
-static var _crowd_frame := -1
-static var _crowd_sum := 0.0
-static var _crowd_prev := 1.0
+static var _rivals: Array[EngineAudio] = []
+static var _rival_frame := -1
+static var _active_rivals: Dictionary = {}
+static var _crowd_count := 1.0
 
 var pod: Pod
 var planet := -1
@@ -53,6 +58,11 @@ var _replica_repairing := false
 var _replica_burning := false
 var _far_prev_dist := -1.0
 var _far_doppler := 1.0
+var _far_env := 1.0
+var _far_selected := false
+var _far_culled := false
+var _far_pitch_spread := 1.0
+var _offroad_phase := 0.0
 var _overheat_phase := 0.0
 var _scrape_rumble_t := 0.0
 var _prev_vib := 0.0
@@ -63,8 +73,61 @@ static func crowd_scale(n: float) -> float:
 	return clampf(1.0 / sqrt(maxf(n, 1.0)), 0.28, 1.0)
 
 
+## Procedural speed-scaled offroad vibration for slow/rough terrain flags (0x08/0x10).
+static func offroad_rumble_for(level: float, speed: float, phase: float) -> Vector2:
+	var spd := absf(speed)
+	if level <= 0.0 or spd <= 25.0:
+		return Vector2.ZERO
+	var spd_t := clampf((spd - 25.0) / 360.0, 0.0, 1.0)
+	var bump_w := 0.72 + 0.28 * sin(phase) * cos(phase * 0.47)
+	var bump_s := 0.65 + 0.35 * sin(phase * 0.61)
+	var weak := clampf(lerpf(0.10, 0.34, spd_t) * level * bump_w, 0.0, 0.45)
+	var strong := clampf(lerpf(0.08, 0.28, spd_t) * level * bump_s, 0.0, 0.38)
+	return Vector2(weak, strong)
+
+
+static func _update_rival_mix(cam: Camera3D) -> void:
+	var alive: Array[EngineAudio] = []
+	var candidates: Array[Dictionary] = []
+	for ea: EngineAudio in _rivals:
+		if not is_instance_valid(ea):
+			continue
+		alive.append(ea)
+		if cam == null or not ea.is_inside_tree() or not is_instance_valid(ea.pod):
+			continue
+		var p := ea.pod
+		if p.out or p.dead or p.respawn_pending:
+			continue
+		var d := ea.global_position.distance_to(cam.global_position) / Pod.UNIT
+		if d >= HEAR:
+			continue
+		var w := 1.0 - clampf((d - OTHER_NEAR) / (HEAR - OTHER_NEAR), 0.0, 1.0)
+		var d_sort := d - (RIVAL_HYSTERESIS if ea._far_selected else 0.0)
+		candidates.append({ea = ea, d = d, d_sort = d_sort, w = w})
+	_rivals = alive
+	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a.d_sort) < float(b.d_sort))
+	_active_rivals.clear()
+	var sum_w2 := 0.0
+	var cap := mini(candidates.size(), MAX_RIVAL_ENGINES)
+	for i in candidates.size():
+		var c: Dictionary = candidates[i]
+		var ea: EngineAudio = c.ea
+		var w := float(c.w)
+		if i < cap:
+			_active_rivals[ea] = true
+			sum_w2 += w * w
+		elif is_instance_valid(ea._far) and ea._far.playing and ea._far_env > 0.01:
+			var wf := w * ea._far_env
+			sum_w2 += wf * wf
+	_crowd_count = maxf(sum_w2, 1.0)
+	_rival_frame = Engine.get_process_frames()
+
+
 func _exit_tree() -> void:
-	if not _spatial and has_node("/root/Controls"):
+	if _spatial:
+		_rivals.erase(self)
+		_active_rivals.erase(self)
+	elif has_node("/root/Controls"):
 		Controls.stop_rumble()
 
 
@@ -76,6 +139,9 @@ func _ready() -> void:
 	# 0.75 + 0.5 · (1 − (bump mass − 50) / 23), from the pod's handling row
 	_pitch_base = 0.75 + 0.5 * (1.0 - ((pod.stats.bump_mass if pod.stats else 50.0) - 50.0) / 23.0)
 	if _spatial:
+		var h := fposmod(float(maxi(pod.pilot, 0)) * 0.6180339887 + 0.17, 1.0)
+		_far_pitch_spread = clampf(lerpf(1.0, _pitch_base, 0.20) * lerpf(0.96, 1.04, h), 0.91, 1.09)
+		_rivals.append(self)
 		_far = AudioStreamPlayer3D.new()
 		_far.bus = &"Sfx3D"
 		_far.max_distance = HEAR * Pod.UNIT
@@ -116,7 +182,9 @@ func _local(dt: float) -> void:
 		_fade = 1.0
 		_boost_played = false
 		_was_boosting = false
+		_offroad_phase = 0.0
 		Controls.set_rumble_channel(&"boost", 0.0, 0.0)
+		Controls.set_rumble_channel(&"offroad", 0.0, 0.0)
 	var r := pod.speed_value / maxf(pod.stats.max_speed if pod.stats else 490.0, 1.0)
 	var g := _gear
 	if r < maxf(GEAR_T[g] - 0.1, 0.0):
@@ -153,12 +221,19 @@ func _local(dt: float) -> void:
 		Controls.set_rumble_channel(&"boost", 0.16, 0.12)
 	else:
 		Controls.set_rumble_channel(&"boost", 0.0, 0.0)
+	if pod.on_offroad and pod.grounded and not silent and not pod.locked and absf(pod.speed_value) > 25.0:
+		var spd_t := clampf((absf(pod.speed_value) - 25.0) / 360.0, 0.0, 1.0)
+		_offroad_phase = fposmod(_offroad_phase + dt * lerpf(9.0, 22.0, spd_t), TAU * 100.0)
+		var rv := offroad_rumble_for(pod.offroad_level, pod.speed_value, _offroad_phase)
+		Controls.set_rumble_channel(&"offroad", rv.x, rv.y)
+	else:
+		Controls.set_rumble_channel(&"offroad", 0.0, 0.0)
 	if pod.vibration > _prev_vib + 0.15 and not silent:
 		Controls.rumble_pulse(0.65, 0.80, 0.20)
 	_prev_vib = pod.vibration
 	# throttle layer, single local player
 	if pod.throttle > 0.5 and not silent:
-		_loop(_thr, 0xae, _pitch_base * 0.2, 0.91 * (0.3 if pod.airborne else 1.0))
+		_loop(_thr, 0xae, _pitch_base * 0.2, THROTTLE_GAIN * (0.3 if pod.airborne else 1.0))
 	else:
 		_stop(_thr)
 	if pod.braking:
@@ -174,24 +249,43 @@ func _local(dt: float) -> void:
 
 
 func _other(dt: float = 1.0 / Pod.FRAME_RATE) -> void:
-	var frame := Engine.get_process_frames()
-	if frame != _crowd_frame:
-		_crowd_prev = maxf(_crowd_sum, 1.0)
-		_crowd_sum = 0.0
-		_crowd_frame = frame
 	var cam := get_viewport().get_camera_3d()
+	if Engine.get_process_frames() != _rival_frame or not is_processing():
+		_update_rival_mix(cam)
 	var d := global_position.distance_to(cam.global_position) / Pod.UNIT if cam else INF
-	if pod.out or pod.dead or pod.respawn_pending or d >= HEAR:
+	if pod.out or pod.dead or pod.respawn_pending or cam == null or d >= HEAR:
+		_far_selected = false
+		_far_culled = false
+		_far_env = 0.0
 		_far_prev_dist = -1.0
 		_far_doppler = 1.0
 		if _far.playing:
 			_far.stop()
 		return
+	_far_selected = _active_rivals.has(self)
+	if _far_selected:
+		if _far_culled:
+			_far_env = move_toward(_far_env, 1.0, RIVAL_FADE_RATE * dt)
+			if _far_env >= 0.999:
+				_far_culled = false
+		else:
+			_far_env = 1.0
+	else:
+		_far_culled = true
+		if not _far.playing:
+			_far_env = 0.0
+		else:
+			_far_env = move_toward(_far_env, 0.0, RIVAL_FADE_RATE * dt)
+		if _far_env <= 0.001:
+			_far_prev_dist = -1.0
+			_far_doppler = 1.0
+			if _far.playing:
+				_far.stop()
+			return
 	var id := 0xa6 + (maxi(pod.pilot, 0) & 1)
 	var t := clampf((d - OTHER_NEAR) / (HEAR - OTHER_NEAR), 0.0, 1.0)
 	var w := 1.0 - t
-	_crowd_sum += w * w
-	var gain := Sfx.gain_of(id, OTHER_GAIN) * w * crowd_scale(_crowd_prev)
+	var gain := Sfx.gain_of(id, OTHER_GAIN) * w * crowd_scale(_crowd_count) * _far_env
 	var spatial: bool = Controls.audio.spatial
 	# Use manual linear rolloff over OTHER_NEAR..HEAR (matching swrSound_PlaySpatial 0x426ecc
 	# without Godot's unit_size=0.2m attenuation crushing nearby enemy engines), while keeping
@@ -215,10 +309,16 @@ func _other(dt: float = 1.0 / Pod.FRAME_RATE) -> void:
 		_far_doppler = 1.0
 	_far_prev_dist = d
 	_far.volume_db = linear_to_db(gain)
-	_far.pitch_scale = Sfx.pitch_of(lerpf(0.20, 0.28, clampf(pod.speed_value / 650.0, 0.0, 1.0))) * _far_doppler
+	var base_p := lerpf(0.20, 0.28, clampf(pod.speed_value / 650.0, 0.0, 1.0)) * _far_pitch_spread
+	_far.pitch_scale = Sfx.pitch_of(base_p) * _far_doppler
 	if not _far.playing:
-		_far.stream = Sfx.stream_of(id, true)
-		_far.play()
+		var st := Sfx.stream_of(id, true)
+		if st == null:
+			return
+		_far.stream = st
+		var st_len := st.get_length()
+		var offset := fposmod(float(maxi(pod.pilot, 0)) * 0.6180339887 + randf() * 0.35, 1.0) * st_len if st_len > 0.05 else 0.0
+		_far.play(offset)
 
 
 ## InRaceEngineUI 0x461e6d: burning engines start sound87 and keep86 after1.8s;

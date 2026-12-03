@@ -2,7 +2,7 @@
 
 ## Quick Setup (Desktop Mode)
 
-1. Extract `swe1r-godot-v0.1.2-linux-x86_64.tar.gz` (or clone the repo).
+1. Extract `swe1r-godot-v0.1.3-linux-x86_64.tar.gz` (or clone the repo).
 2. Run **`./SWE1R-Godot`** (single executable for Setup, GUI Launcher, and Game) in Desktop Mode — no `sudo`, `pacman`, Proton, or disabling SteamOS read-only mode required.
    On first launch it downloads portable `uv` + Python 3.12 + `pefile` into `.runtime/` and native Linux `Godot 4.7.2` into `engine/` (SHA256-verified).
 3. In the GUI Launcher window:

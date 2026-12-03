@@ -79,7 +79,7 @@ Both comparison shots show the default **1999 Stock** visuals converted solely f
 
 ### Option A — Windows (`x64`)
 
-1. Download **`swe1r-godot-v0.1.2-win64.zip`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.2) and extract it to a writable folder.
+1. Download **`swe1r-godot-v0.1.3-win64.zip`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.3) and extract it to a writable folder.
 2. Run **`SWE1R-Godot.exe`** (single GUI launcher executable — on first run it creates an isolated Python `.venv` with `pefile` if needed).
 3. Confirm your auto-detected **Steam** or **GOG** folder (or click **Browse...**), optionally toggle **Import existing saves** or the off-by-default **HD Packs**, and click **Patch & Install**.
 4. Click **Play Game** in the Launcher (or run **`SWE1R-Godot.exe --play`** directly for shortcuts).
@@ -89,7 +89,7 @@ Both comparison shots show the default **1999 Stock** visuals converted solely f
 
 Runs **natively on Linux** (Vulkan / OpenGL) — no `sudo`, `pacman`, Proton, or disabling SteamOS read-only mode required:
 
-1. Download **`swe1r-godot-v0.1.2-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.2) and extract it.
+1. Download **`swe1r-godot-v0.1.3-linux-x86_64.tar.gz`** from [GitHub Releases](https://github.com/NuclearMeltdown/swe1r-godot/releases/tag/v0.1.3) and extract it.
 2. In Desktop Mode (or terminal), run **`./SWE1R-Godot`** (single executable — on first launch it automatically downloads portable `uv`/Python and native Linux Godot 4.7.2 into local subfolders).
 3. Point the Launcher at your **Steam/Proton** or **GOG** install of *Star Wars Episode I: Racer*, configure optional save import or HD packs, and leave **Add SWE1R-Godot to Steam automatically after patching** checked (or click **Add to Steam** afterwards).
 4. Click **Patch & Install** — the Launcher backs up `shortcuts.vdf`, safely shuts down Desktop Steam (`steam -shutdown`) so edits are preserved, and adds a native Linux Non-Steam entry (`./SWE1R-Godot --play`, no Proton) with the official SWE1R cover artwork + a subtle Godot corner badge. Switch back to **Gaming Mode** and launch directly.

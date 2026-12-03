@@ -242,7 +242,7 @@ def build_linux_tarball(output: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["win64", "linux", "all"], default="all")
-    parser.add_argument("--version", default="v0.1.2")
+    parser.add_argument("--version", default="v0.1.3")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
 

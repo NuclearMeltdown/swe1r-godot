@@ -22,13 +22,24 @@ func check(ok: bool, why: String) -> void:
 		push_error(why)
 
 
-func _has_limiter(bus_idx: int) -> bool:
+func _has_clean_dynamics(bus_idx: int) -> bool:
 	if bus_idx < 0:
 		return false
+	var has_amp := false
+	var has_comp := false
+	var has_hard := false
+	var has_legacy := false
 	for k in AudioServer.get_bus_effect_count(bus_idx):
-		if AudioServer.get_bus_effect(bus_idx, k) is AudioEffectLimiter:
-			return true
-	return false
+		var fx := AudioServer.get_bus_effect(bus_idx, k)
+		if fx is AudioEffectAmplify and (fx as AudioEffectAmplify).volume_db < 0.0:
+			has_amp = true
+		elif fx is AudioEffectCompressor:
+			has_comp = true
+		elif fx is AudioEffectHardLimiter:
+			has_hard = true
+		elif fx is AudioEffectLimiter:
+			has_legacy = true
+	return has_amp and has_comp and has_hard and not has_legacy
 
 
 func _ready() -> void:
@@ -57,14 +68,111 @@ func _ready() -> void:
 			"30 Hz SLIDE traction over 1.0 s at grip=0.225 must retain ~0.19 lateral velocity (got %.4f)" % lat_keep)
 	sp.free()
 
-	# 2. Audio limiters on Master & Sfx3D + crowd attenuation.
+	# 2. Clean audio dynamics on Master & Sfx3D + rival/spatial voice caps + offroad rumble.
 	var sfx3d_bus := AudioServer.get_bus_index("Sfx3D")
-	check(_has_limiter(0), "Master bus (0) must have AudioEffectLimiter")
-	check(_has_limiter(sfx3d_bus), "Sfx3D bus must have AudioEffectLimiter")
+	check(_has_clean_dynamics(0), "Master bus (0) must use Amplify + Compressor + AudioEffectHardLimiter without legacy AudioEffectLimiter")
+	check(_has_clean_dynamics(sfx3d_bus), "Sfx3D bus must use Amplify + Compressor + AudioEffectHardLimiter without legacy AudioEffectLimiter")
 	check(EngineAudio.OTHER_GAIN <= 1.05,
 			"EngineAudio.OTHER_GAIN must be reduced below original 1.25 (got %.2f)" % EngineAudio.OTHER_GAIN)
 	check(is_equal_approx(EngineAudio.crowd_scale(1.0), 1.0) and EngineAudio.crowd_scale(11.0) < 0.35,
 			"EngineAudio.crowd_scale must stay 1.0 solo and attenuate 11-pod pack below 0.35 (got %.3f)" % EngineAudio.crowd_scale(11.0))
+
+	# 2b. 11-pod start grid: hard cap to MAX_RIVAL_ENGINES, distinct pitches, no Frame-0 crowd spike, spatial SFX cap & dedup.
+	var audio_probe := Node3D.new()
+	add_child(audio_probe)
+	var cam_probe := Camera3D.new()
+	audio_probe.add_child(cam_probe)
+	cam_probe.make_current()
+	var rival_eas: Array[EngineAudio] = []
+	for k in 11:
+		var rp := Pod.new()
+		rp.pilot = k
+		rp.stats = PodStats.by_id(k).duplicate()
+		rp.ai = true
+		rp.speed_value = 300.0
+		rp.position = Vector3(float(k - 5) * 4.0 * Pod.UNIT, 0.0, -float(k) * 3.0 * Pod.UNIT)
+		var rea := EngineAudio.new()
+		rp.add_child(rea)
+		audio_probe.add_child(rp)
+		rp.set_physics_process(false)
+		rea.set_process(false)
+		rival_eas.append(rea)
+	for rea in rival_eas:
+		rea._other(0.05)
+	var playing_rivals := 0
+	var pitch_set := {}
+	for rea in rival_eas:
+		if rea._far.playing:
+			playing_rivals += 1
+			pitch_set[snappedf(rea._far.pitch_scale, 0.0001)] = true
+	check(playing_rivals == EngineAudio.MAX_RIVAL_ENGINES,
+			"Start-grid rival engines must cap at MAX_RIVAL_ENGINES=%d (got %d)" % [EngineAudio.MAX_RIVAL_ENGINES, playing_rivals])
+	check(pitch_set.size() >= 3,
+			"Active rival engines must spread pitch/phase cleanly instead of stacking identical tones (unique=%d)" % pitch_set.size())
+	check(EngineAudio._crowd_count > 3.0,
+			"Start-grid crowd_count must reflect nearby pack on frame 0 without delayed spike (got %.2f)" % EngineAudio._crowd_count)
+
+	for p3d in Sfx._spatial_players:
+		p3d.stop()
+		p3d.stream = null
+	Sfx._spatial_ids.fill(-1)
+	Sfx._spatial_started.fill(-10.0)
+	for _burst in 6:
+		Sfx.play_spatial_range(0x37, 6, Vector3(0.0, 0.0, -20.0 * Pod.UNIT), 0.25, 1.0, 10.0, 200.0)
+	var dup_0x37 := 0
+	for i in Sfx.VOICES:
+		if Sfx._spatial_players[i].playing and Sfx._spatial_ids[i] == 0x37:
+			dup_0x37 += 1
+	check(dup_0x37 == 1, "Same-tick spatial burst of slot 0x37 must deduplicate to 1 voice (got %d)" % dup_0x37)
+	for slot_id in [0x34, 0x35, 0x36, 0x39, 0x3c, 0x87, 0x88]:
+		if Sfx.stream_of(slot_id) != null:
+			Sfx.play_spatial_range(slot_id, 6, Vector3(0.0, 0.0, -25.0 * Pod.UNIT), 0.25, 1.0, 10.0, 200.0)
+	var total_spatial := 0
+	for p3d in Sfx._spatial_players:
+		if p3d.playing:
+			total_spatial += 1
+		p3d.stop()
+		p3d.stream = null
+	Sfx._spatial_ids.fill(-1)
+	Sfx._spatial_started.fill(-10.0)
+	check(total_spatial > 0 and total_spatial <= Sfx.SPATIAL_CAP,
+			"Simultaneous 3D SFX bursts must stay capped at SPATIAL_CAP=%d (got %d)" % [Sfx.SPATIAL_CAP, total_spatial])
+
+	# 2c. Offroad controller vibration curve & grounded/airborne gating.
+	check(EngineAudio.offroad_rumble_for(0.0, 320.0, 0.8) == Vector2.ZERO \
+			and EngineAudio.offroad_rumble_for(1.0, 15.0, 0.8) == Vector2.ZERO,
+			"Offroad rumble must stay zero when offroad_level=0 or speed<=25")
+	var off_rv := EngineAudio.offroad_rumble_for(0.85, 340.0, 1.2)
+	check(off_rv.x > 0.05 and off_rv.y > 0.05,
+			"Offroad rumble must produce non-zero weak/strong motor output at race speed (got %s)" % str(off_rv))
+	var local_rp := Pod.new()
+	local_rp.pilot = 0
+	local_rp.stats = PodStats.by_id(0).duplicate()
+	local_rp.locked = false
+	local_rp.grounded = true
+	local_rp.on_offroad = true
+	local_rp.offroad_level = 0.65
+	local_rp.speed_value = 320.0
+	local_rp.heat = 100.0
+	var local_ea := EngineAudio.new()
+	local_rp.add_child(local_ea)
+	audio_probe.add_child(local_rp)
+	local_rp.set_physics_process(false)
+	local_ea.set_process(false)
+	local_ea._local(0.05)
+	check(Controls._rumble_cont.has(&"offroad"),
+			"Local EngineAudio must activate 'offroad' rumble channel on grounded offroad terrain")
+	local_rp.grounded = false
+	local_ea._local(0.05)
+	check(not Controls._rumble_cont.has(&"offroad"),
+			"Going airborne must immediately clear 'offroad' rumble channel")
+	local_rp.grounded = true
+	local_rp.on_offroad = false
+	local_ea._local(0.05)
+	check(not Controls._rumble_cont.has(&"offroad"),
+			"Returning to normal track must keep 'offroad' rumble channel cleared")
+	Controls.stop_rumble()
+	audio_probe.free()
 
 	# 3. Overheat 3-beep waveform & Controls rumble API.
 	check(EngineAudio.overheat_beep_active(0.08) and not EngineAudio.overheat_beep_active(0.22) \

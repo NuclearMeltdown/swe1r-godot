@@ -3,6 +3,9 @@ extends Node
 ## and the music state machine (swrSound_SetMusicFade 0x4277f0, swrSound_UpdateMusic 0x427880).
 
 const VOICES := 8
+const SPATIAL_CAP := 5             # max simultaneous 3D SFX voices (array keeps VOICES=8 for compat)
+const SPATIAL_SAME_SLOT_CAP := 2   # max simultaneous 3D copies of the exact same slot
+const SPATIAL_RETRIGGER_GAP := 0.045
 const LOOPING_PRIORITY := 8
 const KEEP_GRACE := 0.1          # a keep-alive loop nobody asked for this long begins fading out
 const KEEP_FADE_IN := 6.0        # smooth fade-in rate for keep-alive UI/ambience loops (0x4b/0x4f)
@@ -32,6 +35,7 @@ var _players: Array[AudioStreamPlayer] = []
 var _spatial_players: Array[AudioStreamPlayer3D] = []
 var _spatial_prio: PackedInt32Array
 var _spatial_ids: PackedInt32Array
+var _spatial_started: PackedFloat64Array
 var _ids: PackedInt32Array
 var _prio: PackedInt32Array
 var _merge: PackedByteArray
@@ -76,6 +80,8 @@ func _ready() -> void:
 	_spatial_prio.resize(VOICES)
 	_spatial_ids.resize(VOICES)
 	_spatial_ids.fill(-1)
+	_spatial_started.resize(VOICES)
+	_spatial_started.fill(-10.0)
 	_prio.resize(VOICES)
 	_merge.resize(VOICES)
 	_keep.resize(VOICES)
@@ -156,19 +162,6 @@ func play(id: int, priority: int, p: float, vol: float, merge := false, bus := &
 ## swrSound_PlaySpatialRange 0x426d10: a 3D voice with the same spatial toggle as engines.
 ## Positions are in Godot metres; near/far are the source's original game units.
 func play_spatial_range(id: int, priority: int, position: Vector3, p: float, vol: float, near: float, far: float) -> void:
-	var voice := -1
-	for i in VOICES:
-		if not _spatial_players[i].playing:
-			voice = i
-			break
-	if voice < 0:
-		var low := priority
-		for i in VOICES:
-			if _spatial_prio[i] < low:
-				low = _spatial_prio[i]
-				voice = i
-	if voice < 0:
-		return
 	var stream := stream_of(id)
 	if stream == null:
 		return
@@ -186,6 +179,48 @@ func play_spatial_range(id: int, priority: int, position: Vector3, p: float, vol
 		gain *= 1.0 - t
 	if gain <= 0.0:
 		return
+	var now := Time.get_ticks_msec() * 0.001
+	var active_total := 0
+	var same_count := 0
+	var oldest_same := -1
+	var oldest_same_t := INF
+	var recent_same := -1
+	for i in SPATIAL_CAP:
+		if not _spatial_players[i].playing:
+			continue
+		active_total += 1
+		if _spatial_ids[i] == id:
+			same_count += 1
+			if _spatial_started[i] < oldest_same_t:
+				oldest_same_t = _spatial_started[i]
+				oldest_same = i
+			if now - _spatial_started[i] < SPATIAL_RETRIGGER_GAP:
+				recent_same = i
+	if recent_same >= 0:
+		var existing := _spatial_players[recent_same]
+		if gain > db_to_linear(existing.volume_db):
+			existing.volume_db = linear_to_db(gain)
+			existing.global_position = position
+		return
+	var voice := -1
+	if same_count >= SPATIAL_SAME_SLOT_CAP:
+		voice = oldest_same
+	else:
+		for i in SPATIAL_CAP:
+			if not _spatial_players[i].playing:
+				voice = i
+				break
+		if voice < 0:
+			var low := priority
+			for i in SPATIAL_CAP:
+				if _spatial_prio[i] < low:
+					low = _spatial_prio[i]
+					voice = i
+	if voice < 0:
+		return
+	var live_after := active_total + (0 if _spatial_players[voice].playing else 1)
+	if live_after >= 3:
+		gain *= clampf(sqrt(2.0 / float(live_after)), 0.58, 1.0)
 	var player := _spatial_players[voice]
 	player.stream = stream
 	player.volume_db = linear_to_db(gain)
@@ -199,6 +234,7 @@ func play_spatial_range(id: int, priority: int, position: Vector3, p: float, vol
 	player.play()
 	_spatial_prio[voice] = priority
 	_spatial_ids[voice] = id
+	_spatial_started[voice] = now
 
 
 ## A keep-alive loop (param 5 = 1): the mixer drops every voice not asked for again this frame
@@ -439,6 +475,7 @@ func stop_voices() -> void:
 		if not racing or _is_voice_slot(_spatial_ids[i]):
 			_spatial_players[i].stop()
 			_spatial_ids[i] = -1
+			_spatial_started[i] = -10.0
 	_delayed = [-1, 0, 0]
 
 

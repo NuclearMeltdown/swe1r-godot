@@ -148,6 +148,8 @@ var on_fall := false
 var on_soft := false
 var on_swamp := false
 var on_side := false
+var on_offroad := false
+var offroad_level := 0.0
 var tilt_manual := 0.0                  # tiltManualMult: the roll buttons, -1 left .. 1 right
 var zon := false                         # flags0 ZON / ZOFF
 var zoff := false
@@ -1066,6 +1068,8 @@ func _surface_tag(pos: Vector3, dt: float) -> void:
 	on_soft = false
 	on_swamp = false
 	on_side = false
+	on_offroad = false
+	offroad_level = 0.0
 	_tag_dt = dt
 	var m := terrain_mesh
 	if m >= 0 and track.mesh_unk1[m] >= 0:
@@ -1078,6 +1082,12 @@ func _surface_tag(pos: Vector3, dt: float) -> void:
 		on_fall = r & 0x4000 != 0
 		on_soft = r & 0x8000 != 0
 		on_swamp = r & 0x400 != 0
+		if r & 0x10:
+			on_offroad = true
+			offroad_level = 1.0
+		elif r & 0x8:
+			on_offroad = true
+			offroad_level = 0.85 if on_swamp else 0.65
 		on_side = r & 0x20000000 != 0
 		if track.mesh_trig[m] >= 0:
 			track.activate_triggers(self, track.mesh_trig[m], pos, lap)

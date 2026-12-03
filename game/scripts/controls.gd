@@ -124,8 +124,8 @@ func _ready() -> void:
 	for bus in ["Voice", "Sfx3D"]:
 		AudioServer.add_bus()
 		AudioServer.set_bus_name(AudioServer.bus_count - 1, bus)
-	_attach_audio_limiter(0, -1.0, -3.0, 8.0)
-	_attach_audio_limiter(AudioServer.get_bus_index("Sfx3D"), -1.5, -4.0, 6.0)
+	_attach_audio_dynamics(0, -3.0, -7.0, 3.5, 2000.0, 160.0, -1.0)
+	_attach_audio_dynamics(AudioServer.get_bus_index("Sfx3D"), -3.0, -9.0, 3.5, 1500.0, 140.0, -1.5)
 	get_window().size_changed.connect(_render_scale)
 	if OS.get_environment("SteamDeck") == "1" or OS.get_cmdline_user_args().has("--steam-deck"):
 		fullscreen = true
@@ -528,14 +528,25 @@ func _ensure(action: String) -> void:
 		InputMap.add_action(action, 0.15)
 
 
-func _attach_audio_limiter(bus_idx: int, ceiling_db: float, threshold_db: float, soft_ratio: float) -> void:
+## Attaches headroom trim, smooth compressor, and true lookahead hard limiter to prevent digital saturation.
+func _attach_audio_dynamics(bus_idx: int, headroom_db: float, comp_threshold_db: float,
+		comp_ratio: float, attack_us: float, release_ms: float, ceiling_db: float) -> void:
 	if bus_idx < 0:
 		return
-	var lim := AudioEffectLimiter.new()
+	var amp := AudioEffectAmplify.new()
+	amp.volume_db = headroom_db
+	AudioServer.add_bus_effect(bus_idx, amp)
+	var comp := AudioEffectCompressor.new()
+	comp.threshold = comp_threshold_db
+	comp.ratio = comp_ratio
+	comp.attack_us = attack_us
+	comp.release_ms = release_ms
+	comp.gain = 0.0
+	AudioServer.add_bus_effect(bus_idx, comp)
+	var lim := AudioEffectHardLimiter.new()
+	lim.pre_gain_db = 0.0
 	lim.ceiling_db = ceiling_db
-	lim.threshold_db = threshold_db
-	lim.soft_clip_db = 2.0
-	lim.soft_clip_ratio = soft_ratio
+	lim.release = 0.12
 	AudioServer.add_bus_effect(bus_idx, lim)
 
 

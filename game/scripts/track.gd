@@ -918,6 +918,8 @@ func _load_triggers(info: Dictionary) -> void:
 					_flags[i] = flag
 			100, 212:
 				f |= 2
+			102:
+				_disable_coll(int(d.obj))
 			202:
 				f |= 2
 				if planet == 1:
@@ -1029,6 +1031,21 @@ func _hide_tree(n: Node) -> void:
 	var me := _objects.find(n)
 	if me >= 0:
 		_obj_hidden[me] = 1
+
+
+## Clears collision layers on a shatterable object while keeping its visual mesh visible until hit.
+func _disable_coll(o: int) -> void:
+	if o < 0 or o >= _objects.size() or _objects[o] == null:
+		return
+	_disable_coll_tree(_objects[o])
+
+
+func _disable_coll_tree(n: Node) -> void:
+	for c in n.get_children():
+		if c is StaticBody3D:
+			(c as StaticBody3D).collision_layer = 0
+		elif c is Node3D:
+			_disable_coll_tree(c)
 
 
 ## swrRace_ActivateTriggersInRange (0x476ac0): walks a trigger list for one pod. A trigger

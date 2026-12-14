@@ -331,7 +331,9 @@ func resolutions() -> Array:
 func apply_video() -> void:
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if vsync else DisplayServer.VSYNC_DISABLED)
 	Engine.max_fps = fps_cap
+	var q := clampi(graphics_quality, 0, 2)
 	RenderingServer.global_shader_parameter_set("n64_tex_filter", clampi(texture_filter, 0, TEX_FILTERS.size() - 1))
+	RenderingServer.global_shader_parameter_set("n64_fx_quality", q)
 	var w := get_window()
 	if aspect_mode == 0:
 		w.content_scale_size = Vector2i.ZERO
@@ -341,8 +343,14 @@ func apply_video() -> void:
 		w.content_scale_size = Vector2i(roundi(900.0 * ratios[clampi(aspect_mode, 1, ratios.size() - 1)]), 900)
 		w.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
 		w.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_KEEP
-	w.msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][graphics_quality]
-	RenderingServer.directional_shadow_atlas_set_size([1024, 2048, 4096][graphics_quality], false)
+	w.msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][q]
+	w.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if q == 0 else Viewport.SCREEN_SPACE_AA_DISABLED
+	RenderingServer.directional_shadow_atlas_set_size([1024, 2048, 4096][q], false)
+	RenderingServer.directional_soft_shadow_filter_set_quality([
+		RenderingServer.SHADOW_QUALITY_SOFT_VERY_LOW,
+		RenderingServer.SHADOW_QUALITY_SOFT_LOW,
+		RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM,
+	][q])
 	var scene := get_tree().current_scene
 	if scene:
 		Scenery.apply_quality(scene)

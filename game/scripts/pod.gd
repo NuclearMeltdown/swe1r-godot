@@ -69,6 +69,8 @@ var on_lava := false                     # fires can't be put out on Lava ground
 var total_damage := 0.0
 var inp := PodInput.new()
 var _ray_q := PhysicsRayQueryParameters3D.new()
+var _wall_broad_q := PhysicsShapeQueryParameters3D.new()
+var _wall_broad_shape := SphereShape3D.new()
 
 # Original state.
 var accel_thrust := 0.0
@@ -110,8 +112,10 @@ var _wall_scrape_dmg_cd := 0.0
 var _skin_pushback := Vector3.ZERO
 var _frame_skin_push := Vector3.ZERO
 var _prev_speed_3d := false
-var _zon_entry_grace := 0.0
-var zoff_timer := 0.0
+var _basis_3d := Basis.IDENTITY          # swrRace Zero-G 3D orthonormal pod basis (zon / zoff)
+var gravity_tube_angle := 0.0            # pod+0x1e0: Zero-G barrel-roll rate deg/s around fwd
+var tube_look_ahead := 0.5               # pod aiLookAhead: Zero-G spline lookahead [0.01..2.0]
+var _zoff_elapsed := 0.0
 var braking := false
 var sliding := false
 var not_accel := false
@@ -173,6 +177,7 @@ func _ready() -> void:
 	collision_layer = 1 << 30            # track groups use the low layers
 	collision_mask = 0
 	add_to_group("pods")
+	_basis_3d = global_basis.orthonormalized()
 	_model = PodModel.new()
 	_model.setup(pilot if pilot >= 0 else (PodStats.all().find(stats) if stats else -1))
 	add_child(_model)
@@ -218,7 +223,6 @@ func _physics_process(delta: float) -> void:
 	flame_attack_cooldown = maxf(flame_attack_cooldown - dt, 0.0)
 	_flame_hit_cd = maxf(_flame_hit_cd - dt, 0.0)
 	_wall_scrape_dmg_cd = maxf(_wall_scrape_dmg_cd - dt, 0.0)
-	_zon_entry_grace = maxf(_zon_entry_grace - dt, 0.0)
 	if invinc_timer > 0.0:
 		invinc_timer -= dt
 	if invincible and invinc_timer <= 0.0:
@@ -283,7 +287,10 @@ func _physics_process(delta: float) -> void:
 	pos = _pod_collision(old, pos, dt)
 	pos = _ground_contact(pos, dt)
 	_surface_tag(pos, dt)
-	_align_nose(dt)
+	if zon or zoff:
+		_update_spline_orientation(pos, dt)
+	else:
+		_align_nose(dt)
 
 	var prev_speed := speed_value
 	var moved := pos - old
@@ -293,6 +300,10 @@ func _physics_process(delta: float) -> void:
 	if moved.dot(fwd) < 0.0:
 		speed_value = -speed_value
 	_set_pose(pos, dt)
+	if not zon and zoff and (ground_dist < 12.0 or _zoff_elapsed > 8.0):
+		zoff = false
+		_zoff_elapsed = 0.0
+		gravity_tube_angle = 0.0
 	_race_progress(pos, dt)
 	damage_left = maxf(health[0], maxf(health[1], health[2]))
 	damage_right = maxf(health[3], maxf(health[4], health[5]))
@@ -315,7 +326,7 @@ func _physics_process(delta: float) -> void:
 	_speed_before = prev_speed
 	var metric_switched := speed_3d != _prev_speed_3d
 	_prev_speed_3d = speed_3d
-	if not metric_switched and (not zon or speed_value < 120.0):
+	if not metric_switched and (not zon or (not ai and speed_value < 120.0)):
 		_death_speed(base - death_speed_val, base)
 	# UpdatePhysicsContact: an exploding pod respawns once it slows below 200 or after 2-3 s.
 	if exploding:
@@ -466,25 +477,77 @@ static func _decel(d: float, dt: float) -> float:
 
 
 func _forward() -> Vector3:
+	if zon or zoff:
+		return -_basis_3d.z.normalized()
 	var a := deg_to_rad(yaw)
 	var p := deg_to_rad(nose)
 	return Vector3(-sin(a) * cos(p), sin(p), -cos(a) * cos(p))
 
 
+## swrRace_UpdateSplineOrientation 0x47a610..0x47a92e: authentic 3D Zero-G tube steering,
+## spline lookahead alignment, barrel roll (gravity_tube_angle) and ZOFF upright unroll.
+func _update_spline_orientation(pos: Vector3, dt: float) -> void:
+	var fwd := -_basis_3d.z.normalized()
+	tube_look_ahead = clampf(tube_look_ahead, 0.01, 2.0)
+	if cursor != null:
+		var p0 := cursor.at_offset(0.0).origin
+		var p1 := cursor.at_offset(tube_look_ahead).origin
+		var d2 := p0.distance_squared_to(p1)
+		if d2 < 18000.0:
+			tube_look_ahead = minf(tube_look_ahead + 0.01, 2.0)
+		elif d2 > 90000.0:
+			tube_look_ahead = maxf(tube_look_ahead - 0.01, 0.01)
+		var to_t := p1 - pos
+		if to_t.length_squared() > 1.0:
+			var blend := 1.0 - pow(0.8, dt * FRAME_RATE)
+			fwd = fwd.lerp(to_t.normalized(), blend).normalized()
+	var cur_up := _basis_3d.y.normalized()
+	var right := fwd.cross(cur_up)
+	if right.length_squared() < 1e-6:
+		right = _basis_3d.x.normalized()
+	right = right.normalized()
+	cur_up = right.cross(fwd).normalized()
+	_basis_3d = Basis(right, cur_up, -fwd)
+	if zon:
+		gravity_tube_angle -= 2.0 * dt * turn_rate_target
+		gravity_tube_angle += 1000.0 * dt * tilt_manual
+		gravity_tube_angle = clampf(gravity_tube_angle, -180.0, 180.0)
+		gravity_tube_angle *= pow(0.98, dt * FRAME_RATE)
+	else:
+		# ZOFF exit unroll: smooth roll toward surface normal (or world up while airborne) before touchdown.
+		var tgt_up := up.normalized() if ground_dist < NO_GROUND else Vector3.UP
+		var proj := tgt_up - fwd * tgt_up.dot(fwd)
+		var roll_err_deg := 0.0
+		if proj.length_squared() > 1e-4:
+			proj = proj.normalized()
+			roll_err_deg = rad_to_deg(atan2(proj.dot(_basis_3d.x), proj.dot(_basis_3d.y)))
+		gravity_tube_angle = roll_err_deg * 10.0
+	var dyaw := deg_to_rad(dt * turn_rate * 1.5)
+	var dpitch := deg_to_rad(dt * pitch_rate * 1.5) if zon else 0.0
+	var droll := deg_to_rad(dt * gravity_tube_angle)
+	_basis_3d = (_basis_3d
+			* Basis(Vector3.UP, dyaw)
+			* Basis(Vector3.RIGHT, dpitch)
+			* Basis(Vector3.FORWARD, droll)).orthonormalized()
+	var f := -_basis_3d.z
+	if f.x * f.x + f.z * f.z > 1e-4:
+		yaw = rad_to_deg(atan2(-f.x, -f.z))
+	nose = rad_to_deg(asin(clampf(f.y, -1.0, 1.0)))
+	if zon:
+		up = _basis_3d.y
+	_vis_up = _basis_3d.y
+
+
 ## The pod keeps its own pitch and only eases it towards the ground's slope near
 ## the ground; in the air the nose sinks at 22 deg/s (swrRace_AlignToSurface).
-## During Zero-G (`zon`), pitch stays freely 3D under `_turn`; during `zoff`, smoothly aligns.
 func _align_nose(dt: float) -> void:
-	if zon:
+	if zon or zoff:
 		return
 	var a := deg_to_rad(yaw)
 	var flat := Vector3(-sin(a), 0.0, -cos(a))
 	var surf := flat - up * flat.dot(up)
 	var target := rad_to_deg(asin(clampf(surf.normalized().y, -1.0, 1.0))) if surf.length_squared() > 1e-6 else nose
 	var d := (target - nose) * (1.0 / 3.0 if target < nose else 0.5)
-	if zoff:
-		nose += d * clampf(dt * 4.5, 0.05, 0.65)
-		return
 	var hi := stats.hover_height * 1.5
 	var lo := (2.0 * HOVER_RADIUS + stats.hover_height) / 3.0
 	var blend := (hi - ground_dist) / (hi - lo)
@@ -566,8 +629,9 @@ func _control(dt: float) -> void:
 	if zon:
 		if absf(pitch) >= 0.05:
 			var psq := pitch * 1.25
-			pitch_rate_target = clampf(-stats.max_turn_rate * psq * absf(psq) * 0.8 * 0.90,
-					-stats.max_turn_rate * 0.95, stats.max_turn_rate * 0.95)
+			pitch_rate_target = clampf(-stats.max_turn_rate * psq * absf(psq) * 0.8 * 0.5,
+					-stats.max_turn_rate * 0.5, stats.max_turn_rate * 0.5)
+		pitch = 0.0
 	elif pitch > 0.1 or pitch < -0.1:
 		turn_rate_target *= 1.0 - pitch * 0.4
 		if throttle > 0.5 and (pitch > 0.1 or not airborne):
@@ -582,7 +646,7 @@ func _control(dt: float) -> void:
 # swrRace_BoostCharge 0x46bd20: 0 idle, 1 charging, 2 ready. State 0/1 need boost or
 # throttle > 0.6 and pitch > 0.7 (strict); state 2 allows exactly 0.7 and fires on boost.
 func _boost_charge(dt: float) -> bool:
-	if speed_value <= stats.max_speed * 0.75 or exploding or invincible or respawn_pending or finished or boosting:
+	if speed_value <= stats.max_speed * 0.75 or exploding or invincible or respawn_pending or finished or boosting or zon:
 		boost_state = 0
 		return false
 	var boost_held := inp.boost or inp.throttle > 0.6
@@ -732,7 +796,7 @@ func _turn(dt: float) -> void:
 		target *= 0.8
 	elif boosting:
 		target *= 0.5
-	elif not zoff:
+	elif not zon:
 		target *= 1.0 - absf(tilt_manual) * 0.5
 	if magnet:
 		target *= 0.5
@@ -749,35 +813,17 @@ func _turn(dt: float) -> void:
 		turn_rate = 0.0
 	# 0x47acca..0x47ad4b: on magnet surfaces, UpdateTurn receives 0 and auto_tilt is added
 	# directly to yaw (not scaled by dt); off magnet, auto_tilt is a deg/s rate inside UpdateTurn.
-	var yaw_step := (turn_rate + turn_modifier) * dt + auto_tilt if magnet \
-			else (turn_rate + auto_tilt + turn_modifier) * dt
-	yaw = _wrap_heading(yaw + yaw_step)
+	if not zon and not zoff:
+		var yaw_step := (turn_rate + turn_modifier) * dt + auto_tilt if magnet \
+				else (turn_rate + auto_tilt + turn_modifier) * dt
+		yaw = _wrap_heading(yaw + yaw_step)
 	turn_modifier *= _decel(1.5, dt)
 	if absf(turn_modifier) < 0.5:
 		turn_modifier = 0.0
 	if zon:
-		var presp := stats.turn_response * 1.15
-		if pitch_rate <= pitch_rate_target:
-			if pitch_rate < 0.0:
-				presp *= 5.0
-			pitch_rate = minf(pitch_rate + presp * dt, pitch_rate_target)
-		else:
-			if pitch_rate > 0.0:
-				presp *= 5.0
-			pitch_rate = maxf(pitch_rate - presp * dt, pitch_rate_target)
-		nose = clampf(nose + pitch_rate * dt, -78.0, 78.0)
-		# Smooth spline tube-axis alignment (matching swrRace Zero-G tube lookahead)
-		if cursor != null:
-			var look_u := clampf(speed_value * 0.20, 60.0, 140.0)
-			var ahead_m := cursor.at_offset(look_u)
-			var tube_dir := (ahead_m.origin - global_position / UNIT)
-			if tube_dir.length_squared() > 1.0:
-				tube_dir = tube_dir.normalized()
-				var tube_pitch := rad_to_deg(asin(clampf(tube_dir.y, -0.96, 0.96)))
-				var guide_rate := 1.6 if absf(pitch) >= 0.12 else 3.2
-				nose = clampf(move_toward(nose, tube_pitch, guide_rate * 34.0 * dt), -78.0, 78.0)
+		pitch_rate = move_toward(pitch_rate, pitch_rate_target, stats.turn_response * dt)
 	else:
-		pitch_rate = move_toward(pitch_rate, 0.0, 120.0 * dt)
+		pitch_rate = move_toward(pitch_rate, 0.0, stats.turn_response * dt)
 
 
 ## swrRace_UpdateTurn 0x44ae40 keeps +180 as +180 (only one subtraction/addition).
@@ -901,13 +947,6 @@ func _integrate(old: Vector3, fwd: Vector3, dt: float) -> Vector3:
 		var pen := n.dot(hit.position / UNIT) - n.dot(pos)
 		pos += n * (pen + RAY_SKIN)
 		_skin_pushback += n * maxf(0.0, RAY_SKIN - maxf(-pen, 0.0))
-		if zon:
-			var vn := velocity_dir.dot(n)
-			if vn < 0.0:
-				velocity_dir -= n * vn
-				if velocity_dir.length_squared() > 100.0:
-					var slid_pitch := rad_to_deg(asin(clampf(velocity_dir.normalized().y, -0.95, 0.95)))
-					nose = clampf(lerpf(nose, slid_pitch, 0.35), -78.0, 78.0)
 	wall_pushback = pos - saved
 	_frame_skin_push = _skin_pushback
 	return pos
@@ -920,6 +959,13 @@ func _wall_sphere(pos: Vector3) -> Vector3:
 	var r := maxf(stats.intersect_radius * (1.0 - 0.75 * absf(tilt_manual)), 1.5)
 	var space := get_world_3d().direct_space_state
 	var mask := track.collision_mask_for(collision_toggles)
+	if not zon and ground_dist > r + 0.5:
+		_wall_broad_shape.radius = r * UNIT
+		_wall_broad_q.shape = _wall_broad_shape
+		_wall_broad_q.transform = Transform3D(Basis.IDENTITY, pos * UNIT)
+		_wall_broad_q.collision_mask = mask
+		if space.intersect_shape(_wall_broad_q, 1).is_empty():
+			return pos
 	_ray_q.collision_mask = mask
 	var fwd := _forward()
 	var ray_n := 14 if zon else 16
@@ -967,18 +1013,13 @@ func _wall_sphere(pos: Vector3) -> Vector3:
 # Handles Zero-G (`zon` free tube flight) and `zoff` smooth landing settle per SWEP1RCR.EXE.
 func _ground_contact(pos: Vector3, dt: float) -> Vector3:
 	if zon:
-		# Probe downward (with tube-up fallback) solely to refresh terrain_mesh and spot ZOFF exit strips.
-		var zhit := _ground_ray(pos, Vector3.DOWN)
-		if zhit.is_empty():
-			zhit = _ground_ray(pos, -up)
-		if zhit.is_empty():
-			ground_dist = NO_GROUND
-		else:
-			ground_dist = zhit.dist - RAY_SKIN
-		if cursor != null:
-			up = cursor.matrix().basis.z.normalized()
-		else:
-			up = Vector3.UP
+		# UpdateControlAndMove 0x47ae65 + UpdateWallContact 0x47a200:
+		# no ground raycast in Zero-G; terrainModel uses spline_mesh, surface factors stay nominal.
+		terrain_mesh = spline_mesh
+		surface_speed_factor = 1.0
+		surface_grip_factor = 1.0
+		ground_dist = NO_GROUND
+		up = _basis_3d.y.normalized()
 		velocity_slope *= _decel(6.0, dt)
 		auto_tilt = 0.0
 		fall_velocity = 0.0
@@ -1007,19 +1048,11 @@ func _ground_contact(pos: Vector3, dt: float) -> Vector3:
 			up = up.normalized()
 	_slope_steering(up, ground_dist, dt)
 	if zoff:
-		zoff_timer = maxf(zoff_timer - dt, 0.0)
+		_zoff_elapsed += dt
 		fall_timer = 0.0
 		airborne = false
 		hit_bottom = false
-		var g := ground_dist - HOVER_RADIUS
-		var hd := stats.hover_height - HOVER_RADIUS
-		if ground_dist < NO_GROUND and g > hd:
-			var settle := clampf(g - hd, 0.0, maxf(18.0 * dt, 0.45))
-			pos += down * settle
-			ground_dist -= settle
 		fall_velocity = 0.0
-		if ground_dist <= 12.0 or zoff_timer <= 0.0:
-			zoff = false
 	else:
 		pos = _apply_gravity(pos, ground_dist, dt)
 	var before := pos
@@ -1071,7 +1104,9 @@ func _surface_tag(pos: Vector3, dt: float) -> void:
 	on_offroad = false
 	offroad_level = 0.0
 	_tag_dt = dt
-	var m := terrain_mesh
+	var m := spline_mesh if zon else terrain_mesh
+	if zon:
+		terrain_mesh = m
 	if m >= 0 and track.mesh_unk1[m] >= 0:
 		var u := track.mesh_unk1[m]
 		var r := track.mesh_reaction[m]
@@ -1093,18 +1128,22 @@ func _surface_tag(pos: Vector3, dt: float) -> void:
 			track.activate_triggers(self, track.mesh_trig[m], pos, lap)
 		if r & 1:
 			if not zon:
+				_basis_3d = global_basis.orthonormalized()
+				gravity_tube_angle = 0.0
+				tube_look_ahead = 0.5
 				zon = true
 				zoff = false
-				zoff_timer = 0.0
+				_zoff_elapsed = 0.0
 				fall_velocity = 0.0
 				velocity_slope = Vector3.ZERO
-				_zon_entry_grace = 0.25
-		if r & 2 and zon and _zon_entry_grace <= 0.0:
-			velocity_dir = (pos - position_prev) / maxf(dt, 0.001)
+		elif (r & 2) and zon:
+			var v_exit := (pos - position_prev) / maxf(dt, 0.001)
+			if v_exit.length_squared() > 0.01:
+				velocity_dir = v_exit
 			velocity_slope = Vector3.ZERO
 			zon = false
 			zoff = true
-			zoff_timer = 3.0
+			_zoff_elapsed = 0.0
 			fall_velocity = 0.0
 		if r & 4:
 			ice = 200.0
@@ -1122,8 +1161,8 @@ func _surface_tag(pos: Vector3, dt: float) -> void:
 	if finished:
 		skid = 1.0
 	surface_speed_bonus = move_toward(surface_speed_bonus, ice, 25.0 * dt)
-	surface_speed_factor = move_toward(surface_speed_factor, traction, 0.5 * dt)
-	surface_grip_factor = move_toward(surface_grip_factor, skid, 0.5 * dt)
+	surface_speed_factor = 1.0 if (zon and traction >= 1.0) else move_toward(surface_speed_factor, traction, 0.5 * dt)
+	surface_grip_factor = 1.0 if (zon and skid >= 1.0) else move_toward(surface_grip_factor, skid, 0.5 * dt)
 	if on_fall and not airborne and not respawn_pending:
 		respawn_pending = true
 		death_cause = "pit"
@@ -1235,6 +1274,8 @@ func _find_respawn_spot() -> void:
 		else:
 			mesh = cursor.mesh()
 		var bad := mesh < 0 or track.mesh_reaction[mesh] & 0x16000 != 0 or _pod_near(m.origin, 30.0)
+		if zon and mesh >= 0 and (track.mesh_reaction[mesh] & 2) != 0:
+			zon = false
 		if bad:
 			if ray and first:
 				ray = false
@@ -1265,13 +1306,12 @@ func _reset_to_spline(off: float) -> void:
 	nose = rad_to_deg(asin(clampf(f.y, -1.0, 1.0)))
 	up = m.basis.z
 	_vis_up = up
+	_basis_3d = Basis(m.basis.x, m.basis.z, -m.basis.y).orthonormalized()
 	zoff = false
-	zoff_timer = 0.0
-	zon = false
-	_zon_entry_grace = 0.0
+	_zoff_elapsed = 0.0
 	pitch_rate = 0.0
 	pitch_rate_target = 0.0
-	spline_mesh = -1
+	spline_mesh = cursor.mesh() if zon else -1
 	checkpoint_count = 0
 	idle_tick = 0.0
 	move_tick = 0
@@ -1403,7 +1443,7 @@ func _wall_collision(delta: Vector3, dt: float) -> void:
 	var dl := delta.length()
 	var f := 0.0
 	if dl >= 0.1:
-		f = 1.0 if zon else maxf(0.0, 0.7 - up.dot(delta) / dl) / 0.7
+		f = maxf(0.0, 0.7 - up.dot(delta) / dl) / 0.7
 	var h := delta - up * up.dot(delta)
 	var l := h.length()
 	if l < 0.01:
@@ -1411,7 +1451,7 @@ func _wall_collision(delta: Vector3, dt: float) -> void:
 	var n := h / l
 	var fwd := _forward()
 	var fwd_dot := n.dot(fwd)
-	var grav := -up if zoff else Vector3.DOWN
+	var grav := -up if zon else Vector3.DOWN
 	var side_vec := grav.cross(fwd)
 	var side_dot := side_vec.normalized().dot(n) if side_vec.length_squared() > 1e-12 else 0.0
 	var impact := f * fwd_dot * fwd_dot
@@ -1603,14 +1643,19 @@ func _update_fire_audio() -> void:
 
 
 func _set_pose(pos: Vector3, dt: float) -> void:
-	# swrRace_UpdateTurn2 0x477c30: rebuild the pod basis from yaw/nose and the live surface up.
+	# swrRace_UpdateTurn2 0x477c30 / Zero-G 0x47a610: direct 3D basis in Zero-G, else rebuild from yaw/nose/up.
+	if zon or zoff:
+		_vis_up = _basis_3d.y
+		global_transform = Transform3D(_basis_3d, pos * UNIT)
+		return
 	_vis_up = _vis_up.lerp(up, 1.0 - exp(-14.0 * dt)).normalized()
 	var fwd := _forward()
 	var right := fwd.cross(_vis_up)
 	if right.length_squared() < 1e-6:
 		right = fwd.cross(Vector3.UP)
 	right = right.normalized()
-	global_transform = Transform3D(Basis(right, right.cross(fwd), -fwd), pos * UNIT)
+	_basis_3d = Basis(right, right.cross(fwd), -fwd)
+	global_transform = Transform3D(_basis_3d, pos * UNIT)
 
 
 # swrRace_ResetToSpline.
@@ -1629,8 +1674,9 @@ func _reset_motion() -> void:
 	_frame_skin_push = Vector3.ZERO
 	_prev_speed_3d = false
 	_wall_scrape_dmg_cd = 0.0
-	zoff_timer = 0.0
-	_zon_entry_grace = 0.0
+	_zoff_elapsed = 0.0
+	gravity_tube_angle = 0.0
+	tube_look_ahead = 0.5
 	pitch_rate = 0.0
 	pitch_rate_target = 0.0
 	fall_velocity = 0.0
@@ -1681,8 +1727,11 @@ func trigger_hit(decel: float, magnitude: float) -> void:
 	_hit("T201", magnitude)
 
 
-## Trigger 104: blows the pod up to a random side.
+## Trigger 104 (Executioner energy pillar): swrRace_Explode 0x4741de skips AI pods
+## (requires local player flags0 & 0x20 or remote flags1 & 0x04000000).
 func trigger_explode() -> void:
+	if ai:
+		return
 	_explode(1 if randf() < 0.5 else 2, "trigger")
 
 
@@ -1748,6 +1797,8 @@ func _respawn() -> void:
 
 ## Test start on an original track: on the spline at node n.
 func place_at_node(n: int) -> void:
+	zon = false
+	zoff = false
 	place_at(0.0)
 	cursor.seek(n)
 	cursor.t = 0.0
@@ -1788,12 +1839,15 @@ func place_at_grid(slot: int, count: int) -> void:
 
 
 func _place(t: Transform3D) -> void:
+	zon = false
+	zoff = false
 	var fwd := -t.basis.z
 	yaw = rad_to_deg(atan2(-fwd.x, -fwd.z))
 	up = t.basis.y
 	_vis_up = up
 	nose = rad_to_deg(asin(clampf(fwd.y, -1.0, 1.0)))
 	_reset_motion()
+	_basis_3d = t.basis.orthonormalized()
 	_set_pose(t.origin / UNIT + up * stats.hover_height, 1.0)
 	position_prev = global_position / UNIT
 	if track.original and cursor == null:

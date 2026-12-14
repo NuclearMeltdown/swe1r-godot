@@ -98,6 +98,7 @@ const EXPLOSION_DRAG := 2.35
 const VOLUMETRIC_EXHAUST_SHADER := """
 shader_type spatial;
 render_mode unshaded, blend_mix, depth_test_disabled, depth_draw_never, cull_front, shadows_disabled;
+global uniform int n64_fx_quality;
 uniform vec4 core_col : source_color = vec4(1.0, 0.56, 0.14, 1.0);
 uniform vec4 outer_col : source_color = vec4(0.88, 0.25, 0.02, 1.0);
 uniform vec3 nozzle_shape = vec3(2.0, 0.24, 0.24);
@@ -112,7 +113,10 @@ uniform float plume_amt = 1.0;
 uniform float plug_frac = 0.0;
 uniform float ring_inner = 0.0;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
+varying vec3 v_cam_w;
 varying vec3 v_world_pos;
+varying vec3 v_cam_l;
+varying vec3 v_end_l;
 
 float h31(vec3 p) {
 	p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -133,22 +137,27 @@ float vnoise3(vec3 p) {
 
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	v_cam_w = INV_VIEW_MATRIX[3].xyz;
+	v_cam_l = (inverse(MODEL_MATRIX) * vec4(v_cam_w, 1.0)).xyz;
+	v_end_l = VERTEX;
 }
 
 void fragment() {
 	if (dist_fade <= 0.01) {
 		discard;
 	}
-	mat4 inv_model = inverse(MODEL_MATRIX);
-	vec3 cam_w = INV_VIEW_MATRIX[3].xyz;
-	vec3 cam_l = (inv_model * vec4(cam_w, 1.0)).xyz;
-	vec3 end_l = (inv_model * vec4(v_world_pos, 1.0)).xyz;
-	vec3 dir_raw = end_l - cam_l;
+	vec3 dir_w = v_world_pos - v_cam_w;
+	float ray_len_w = length(dir_w);
+	if (ray_len_w < 1e-4) {
+		discard;
+	}
+	vec3 dir_raw = v_end_l - v_cam_l;
 	float ray_len = length(dir_raw);
 	if (ray_len < 1e-4) {
 		discard;
 	}
 	vec3 rd_l = dir_raw / ray_len;
+	vec3 cam_l = v_cam_l;
 
 	float t_scene = 1e6;
 	float raw_d = texture(depth_tex, SCREEN_UV).x;
@@ -156,8 +165,7 @@ void fragment() {
 		vec4 vs = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_d, 1.0);
 		vs.xyz /= vs.w;
 		vec3 ws = (INV_VIEW_MATRIX * vec4(vs.xyz, 1.0)).xyz;
-		vec3 ls = (inv_model * vec4(ws, 1.0)).xyz;
-		t_scene = length(ls - cam_l);
+		t_scene = (length(ws - v_cam_w) / ray_len_w) * ray_len;
 	}
 
 	vec3 inv_rd = vec3(
@@ -175,16 +183,19 @@ void fragment() {
 		discard;
 	}
 
-	const int STEPS = 18;
+	int steps = n64_fx_quality <= 0 ? 6 : (n64_fx_quality == 1 ? 10 : 14);
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
-	float dt = (t_far - t_near) / float(STEPS);
+	float dt = (t_far - t_near) / float(steps);
 	vec3 accum = vec3(0.0);
 	float trans = 1.0;
 	float flk = clamp(flicker_amount, 0.0, 1.0);
 	float p_amt = clamp(plume_amt, 0.0, 1.0);
 	float i_glow = clamp(idle_glow, 0.0, 1.0);
 
-	for (int i = 0; i < STEPS; i++) {
+	for (int i = 0; i < steps; i++) {
+		if (trans < 0.04) {
+			break;
+		}
 		float t = t_near + (float(i) + jitter) * dt;
 		vec3 p = cam_l + rd_l * t;
 		float s = clamp(p.z + 0.5, 0.0, 1.0);
@@ -304,6 +315,7 @@ void fragment() {
 const VOLUMETRIC_COUPLING_SHADER := """
 shader_type spatial;
 render_mode unshaded, blend_mix, depth_test_disabled, depth_draw_never, cull_front, shadows_disabled;
+global uniform int n64_fx_quality;
 
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 uniform float arc_span = 2.0;
@@ -313,6 +325,10 @@ uniform float seed_v = 1.0;
 uniform float dist_fade = 1.0;
 
 varying vec3 v_world_pos;
+varying vec3 v_cam_w;
+varying vec3 v_cam_l;
+varying vec3 v_end_l;
+varying vec3 v_scale_v;
 
 float cp_hash1(float n) {
 	return fract(sin(n * 127.1 + 311.7) * 43758.5453123);
@@ -363,17 +379,27 @@ float cp_ray_pt_dist(vec3 O_m, vec3 D_m, float t0_m, float t1_m, vec3 P_m) {
 
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	v_cam_w = INV_VIEW_MATRIX[3].xyz;
+	v_cam_l = (inverse(MODEL_MATRIX) * vec4(v_cam_w, 1.0)).xyz;
+	v_end_l = VERTEX;
+	v_scale_v = vec3(
+		max(length(MODEL_MATRIX[0].xyz), 0.08),
+		max(length(MODEL_MATRIX[1].xyz), 0.08),
+		max(length(MODEL_MATRIX[2].xyz), 0.12)
+	);
 }
 
 void fragment() {
 	if (startup < 0.01 || dist_fade < 0.01) {
 		discard;
 	}
-	mat4 inv_model = inverse(MODEL_MATRIX);
-	vec3 cam_w = INV_VIEW_MATRIX[3].xyz;
-	vec3 cam_l = (inv_model * vec4(cam_w, 1.0)).xyz;
-	vec3 end_l = (inv_model * vec4(v_world_pos, 1.0)).xyz;
-	vec3 dir_raw = end_l - cam_l;
+	vec3 dir_w = v_world_pos - v_cam_w;
+	float ray_len_w = length(dir_w);
+	if (ray_len_w < 1e-4) {
+		discard;
+	}
+	vec3 cam_l = v_cam_l;
+	vec3 dir_raw = v_end_l - cam_l;
 	float ray_len = length(dir_raw);
 	if (ray_len < 1e-4) {
 		discard;
@@ -386,8 +412,7 @@ void fragment() {
 		vec4 vs = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_d, 1.0);
 		vs.xyz /= vs.w;
 		vec3 ws = (INV_VIEW_MATRIX * vec4(vs.xyz, 1.0)).xyz;
-		vec3 ls = (inv_model * vec4(ws, 1.0)).xyz;
-		t_scene = length(ls - cam_l);
+		t_scene = (length(ws - v_cam_w) / ray_len_w) * ray_len;
 	}
 
 	vec3 inv_rd = vec3(
@@ -405,11 +430,7 @@ void fragment() {
 		discard;
 	}
 
-	vec3 scale_v = vec3(
-		max(length(MODEL_MATRIX[0].xyz), 0.08),
-		max(length(MODEL_MATRIX[1].xyz), 0.08),
-		max(length(MODEL_MATRIX[2].xyz), 0.12)
-	);
+	vec3 scale_v = v_scale_v;
 	vec3 O_m = cam_l * scale_v;
 	vec3 D_raw = rd_l * scale_v;
 	float d_len = length(D_raw);
@@ -425,8 +446,8 @@ void fragment() {
 	float t_a2 = t_run * 1.31 + 7.4;
 	float t_a3 = t_run * 1.67 + 19.8;
 
-	const int SEGS = 18;
-	float inv_segs = 1.0 / float(SEGS);
+	int segs = n64_fx_quality <= 0 ? 5 : (n64_fx_quality == 1 ? 8 : 11);
+	float inv_segs = 1.0 / float(segs);
 	vec3 p1_prev = vec3(0.0, 0.0, -0.5) * scale_v;
 	vec3 p2_prev = p1_prev;
 	vec3 p3_prev = p1_prev;
@@ -437,7 +458,7 @@ void fragment() {
 	float s2_hit = 0.5;
 	float s3_hit = 0.5;
 
-	for (int k = 1; k <= SEGS; k++) {
+	for (int k = 1; k <= segs; k++) {
 		float s = float(k) * inv_segs;
 		float env = pow(sin(s * 3.14159265), 0.78);
 		float s_mid = s - 0.5 * inv_segs;
@@ -466,7 +487,8 @@ void fragment() {
 
 	float spk_core = 0.0;
 	float spk_pink = 0.0;
-	for (int j = 0; j < 6; j++) {
+	int spk_n = n64_fx_quality <= 0 ? 2 : (n64_fx_quality == 1 ? 4 : 6);
+	for (int j = 0; j < spk_n; j++) {
 		float fj = float(j);
 		float s_dir = ((j & 1) == 0) ? 1.0 : -1.0;
 		float spk_phase = fract(cp_hash1(seed_v * 3.7 + fj * 17.9) + s_dir * t_run * (1.45 + 0.32 * fj));
@@ -540,6 +562,7 @@ void fragment() {
 const VOLUMETRIC_CONTRAIL_SHADER := """
 shader_type spatial;
 render_mode unshaded, blend_mix, depth_test_disabled, depth_draw_never, cull_front, shadows_disabled;
+global uniform int n64_fx_quality;
 uniform float dist_fade = 1.0;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 varying vec3 v_world_pos;
@@ -616,9 +639,9 @@ void fragment() {
 		discard;
 	}
 
-	const int STEPS = 10;
+	int steps = n64_fx_quality <= 0 ? 4 : (n64_fx_quality == 1 ? 6 : 8);
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
-	float du = (u_far - u_near) / float(STEPS);
+	float du = (u_far - u_near) / float(steps);
 	float world_scale_dt = du * ray_len_w;
 	float path_dt = min(world_scale_dt, 0.14);
 	vec3 accum = vec3(0.0);
@@ -627,29 +650,34 @@ void fragment() {
 	vec3 cool_c = vec3(0.92, 0.93, 0.95);
 	vec3 warm_c = vec3(0.32, 0.31, 0.31);
 	vec3 soot_c = vec3(0.085, 0.082, 0.086);
+	float v_head_in = smoothstep(0.0, 0.04, v_v_mid);
+	float soot_fade = pow(clamp(1.0 - v_v_mid / 0.68, 0.0, 1.0), 1.45);
+	float steam_fade = pow(clamp(1.0 - v_v_mid, 0.0, 1.0), 1.45);
+	float v_tail_gate = smoothstep(0.95, 0.58, v_v_mid);
+	float z_lo = v_v_mid < 0.05 ? -v_half_ratio * 1.02 : -v_half_ratio - 0.004;
 
-	for (int i = 0; i < STEPS; i++) {
+	for (int i = 0; i < steps; i++) {
+		if (trans < 0.04) {
+			break;
+		}
 		float u = u_near + (float(i) + jitter) * du;
 		vec3 pl = v_cam_l + dir_l * u;
 		float cz = clamp(pl.z, -v_half_ratio, v_half_ratio);
-		float end_cap = (pl.z >= (v_v_mid < 0.05 ? -v_half_ratio * 1.02 : -v_half_ratio - 0.004)
-				&& pl.z <= v_half_ratio + 0.004) ? 1.0 : 0.0;
+		float end_cap = (pl.z >= z_lo && pl.z <= v_half_ratio + 0.004) ? 1.0 : 0.0;
 		float s = clamp(0.5 * (pl.z / max(v_half_ratio, 0.01) + 1.0), 0.0, 1.0);
 		float rad = mix(v_r0, v_r1, s);
 		float cap_d = length(vec3(pl.xy * 2.0, (pl.z - cz) * 2.0)) / max(rad, 0.05);
 		if (cap_d < 1.18 && end_cap > 0.5) {
 			vec3 pw = v_cam_w + dir_w * u;
 			float n1 = c_noise3(pw * 0.42 - vec3(0.0, TIME * 0.35, 0.0));
-			float n2 = c_noise3(pw * 1.15 + vec3(4.2, -TIME * 0.70, 2.7));
+			float n2 = n64_fx_quality > 0 ? c_noise3(pw * 1.15 + vec3(4.2, -TIME * 0.70, 2.7)) : n1;
 			float wisp = n1 * 0.68 + n2 * 0.32;
 			float hot = mix(v_col.r, v_col.b, s);
 			float base_a = mix(v_col.g, v_col.a, s);
 			float soot_w = smoothstep(0.55, 0.92, hot);
 			float radial = 1.0 - smoothstep(mix(0.18, 0.14, soot_w), mix(1.05, 1.02, soot_w), cap_d - (wisp - 0.5) * mix(0.28, 0.22, soot_w));
-			float head_in = mix(smoothstep(0.0, 0.04, v_v_mid), 1.0, soot_w);
-			float soot_fade = pow(clamp(1.0 - v_v_mid / 0.68, 0.0, 1.0), 1.45);
-			float steam_fade = pow(clamp(1.0 - v_v_mid, 0.0, 1.0), 1.45);
-			float tail_out = mix(steam_fade, soot_fade, soot_w) * smoothstep(0.95, 0.58, v_v_mid);
+			float head_in = mix(v_head_in, 1.0, soot_w);
+			float tail_out = mix(steam_fade, soot_fade, soot_w) * v_tail_gate;
 			float widen_comp = 1.0 + v_v_mid * 1.65 * soot_w;
 			float puff = mix(0.65 + 0.85 * wisp, 0.82 + 0.42 * smoothstep(0.15, 0.85, wisp), soot_w);
 			float dens = radial * base_a * head_in * tail_out * puff;
@@ -676,6 +704,7 @@ void fragment() {
 const VOLUMETRIC_FIRE_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_front, depth_test_disabled, depth_draw_never, blend_mix, shadows_disabled;
+global uniform int n64_fx_quality;
 
 uniform vec3 box_min = vec3(-1.0);
 uniform vec3 box_max = vec3(1.0);
@@ -698,7 +727,9 @@ uniform vec3 up_dir = vec3(0.0, 1.0, 0.0);
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 
 varying vec3 v_world_pos;
-varying vec3 v_local_box;
+varying vec3 v_cam_w;
+varying vec3 v_cam_l;
+varying vec3 v_end_l;
 
 float hash31(vec3 p) {
 	p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -744,18 +775,23 @@ vec3 blackbody(float t) {
 
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	v_local_box = VERTEX;
+	v_cam_w = INV_VIEW_MATRIX[3].xyz;
+	v_cam_l = (inverse(MODEL_MATRIX) * vec4(v_cam_w, 1.0)).xyz;
+	v_end_l = VERTEX;
 }
 
 void fragment() {
 	if (node_count < 2 || (burn_factor <= 0.005 && smoke_factor <= 0.005)) {
 		discard;
 	}
-	vec3 cam_world = INV_VIEW_MATRIX[3].xyz;
+	vec3 dir_w = v_world_pos - v_cam_w;
+	float ray_len_w = length(dir_w);
+	if (ray_len_w < 1e-4) {
+		discard;
+	}
 	vec3 b_sz = max(box_max - box_min, vec3(1e-4));
-	mat4 inv_m = inverse(MODEL_MATRIX);
-	vec3 cam_o = local_space ? (box_min + ((inv_m * vec4(cam_world, 1.0)).xyz + 0.5) * b_sz) : cam_world;
-	vec3 end_p = local_space ? (box_min + (v_local_box + 0.5) * b_sz) : v_world_pos;
+	vec3 cam_o = local_space ? (box_min + (v_cam_l + 0.5) * b_sz) : v_cam_w;
+	vec3 end_p = local_space ? (box_min + (v_end_l + 0.5) * b_sz) : v_world_pos;
 	vec3 rd_raw = end_p - cam_o;
 	float rd_len = length(rd_raw);
 	if (rd_len < 1e-4) {
@@ -769,8 +805,7 @@ void fragment() {
 		vec4 view_s = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_d, 1.0);
 		view_s.xyz /= view_s.w;
 		vec3 world_s = (INV_VIEW_MATRIX * vec4(view_s.xyz, 1.0)).xyz;
-		vec3 sc_p = local_space ? (box_min + ((inv_m * vec4(world_s, 1.0)).xyz + 0.5) * b_sz) : world_s;
-		t_scene = length(sc_p - cam_o);
+		t_scene = (length(world_s - v_cam_w) / ray_len_w) * rd_len;
 	}
 
 	vec3 inv_rd = vec3(
@@ -797,9 +832,12 @@ void fragment() {
 	float g_intensity = fire_meta[0].z;
 	float wind_t = fire_meta[0].w;
 	float max_aspect = max(nozzle_aspect.x, nozzle_aspect.y);
+	int eff_max_steps = min(max_steps, n64_fx_quality <= 0 ? 14 : (n64_fx_quality == 1 ? 24 : 36));
+	float min_substep = n64_fx_quality <= 0 ? 0.14 : (n64_fx_quality == 1 ? 0.09 : 0.06);
+	float min_skip = n64_fx_quality <= 0 ? 0.24 : 0.16;
 
 	for (int s = 0; s < 36; s++) {
-		if (s >= max_steps || t >= t_far || trans < 0.025) {
+		if (s >= eff_max_steps || t >= t_far || trans < 0.025) {
 			break;
 		}
 		vec3 p = cam_o + rd * t;
@@ -831,7 +869,7 @@ void fragment() {
 		float dist = sqrt(best_d2);
 		float outer_r = best_rad * mix(1.55 * max(max_aspect, 1.0), 1.55, smoothstep(0.05, 0.55, best_s));
 		if (dist < outer_r) {
-			float substep = min(clamp(best_rad * 0.32, 0.06, 0.24), max(t_far - t, 0.04));
+			float substep = min(clamp(best_rad * 0.32, min_substep, 0.24), max(t_far - t, 0.04));
 			float u_r = dot(best_dp, nozzle_right) / max(nozzle_aspect.x * best_rad, 0.03);
 			float v_r = dot(best_dp, nozzle_up) / max(nozzle_aspect.y * best_rad, 0.03);
 			float nr_ellip = length(vec2(u_r, v_r));
@@ -840,7 +878,7 @@ void fragment() {
 			float adv_spd = mix(4.5, 22.0, wind_t);
 			vec3 np = p * noise_scale - best_tang * (TIME * adv_spd) - up_dir * (TIME * 2.6);
 			float n = fbm3(np);
-			float n_hi = noise3(np * 2.15 - best_tang * (TIME * adv_spd * 0.55));
+			float n_hi = n64_fx_quality > 0 ? noise3(np * 2.15 - best_tang * (TIME * adv_spd * 0.55)) : n;
 			float turb = n * 0.66 + n_hi * 0.34;
 
 			float phys_env = max_flame_m > 0.001 ? (1.0 - smoothstep(max_flame_m * 0.36, max_flame_m, length(p - fire_nodes[0].xyz))) : 1.0;
@@ -875,7 +913,7 @@ void fragment() {
 			trans *= exp(-sigma_t * substep);
 			t += substep;
 		} else {
-			t += max(dist - outer_r * 0.85, 0.16);
+			t += max(dist - outer_r * 0.85, min_skip);
 		}
 	}
 
@@ -891,12 +929,17 @@ void fragment() {
 const VOLUMETRIC_EXPLOSION_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_front, depth_test_disabled, depth_draw_never, blend_mix, shadows_disabled;
+global uniform int n64_fx_quality;
 
 uniform float age_t = 0.0;
 uniform float seed_v = 1.0;
 uniform float stretch = 0.0;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 varying vec3 v_world_pos;
+varying vec3 v_cam_w;
+varying vec3 v_cam_l;
+varying vec3 v_end_l;
+varying vec3 v_half_ext;
 
 float ex_h31(vec3 p) {
 	p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -947,17 +990,27 @@ vec3 ex_blackbody(float t) {
 
 void vertex() {
 	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	v_cam_w = INV_VIEW_MATRIX[3].xyz;
+	v_cam_l = (inverse(MODEL_MATRIX) * vec4(v_cam_w, 1.0)).xyz;
+	v_end_l = VERTEX;
+	v_half_ext = vec3(
+		length(MODEL_MATRIX[0].xyz),
+		length(MODEL_MATRIX[1].xyz),
+		length(MODEL_MATRIX[2].xyz)
+	) * 0.5;
 }
 
 void fragment() {
 	if (age_t >= 1.0) {
 		discard;
 	}
-	mat4 inv_model = inverse(MODEL_MATRIX);
-	vec3 cam_w = INV_VIEW_MATRIX[3].xyz;
-	vec3 cam_l = (inv_model * vec4(cam_w, 1.0)).xyz;
-	vec3 end_l = (inv_model * vec4(v_world_pos, 1.0)).xyz;
-	vec3 dir_raw = end_l - cam_l;
+	vec3 dir_w = v_world_pos - v_cam_w;
+	float ray_len_w = length(dir_w);
+	if (ray_len_w < 1e-4) {
+		discard;
+	}
+	vec3 cam_l = v_cam_l;
+	vec3 dir_raw = v_end_l - cam_l;
 	float ray_len = length(dir_raw);
 	if (ray_len < 1e-4) {
 		discard;
@@ -970,8 +1023,7 @@ void fragment() {
 		vec4 vs = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, raw_d, 1.0);
 		vs.xyz /= vs.w;
 		vec3 ws = (INV_VIEW_MATRIX * vec4(vs.xyz, 1.0)).xyz;
-		vec3 ls = (inv_model * vec4(ws, 1.0)).xyz;
-		t_scene = length(ls - cam_l);
+		t_scene = (length(ws - v_cam_w) / ray_len_w) * ray_len;
 	}
 
 	vec3 inv_rd = vec3(
@@ -989,16 +1041,11 @@ void fragment() {
 		discard;
 	}
 
-	const int STEPS = 24;
+	int steps = n64_fx_quality <= 0 ? 10 : (n64_fx_quality == 1 ? 16 : 24);
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
-	float dt = (t_far - t_near) / float(STEPS);
-	float world_scale = length((MODEL_MATRIX * vec4(rd_l, 0.0)).xyz);
-	float w_dt = dt * world_scale;
-	vec3 half_ext = vec3(
-		length(MODEL_MATRIX[0].xyz),
-		length(MODEL_MATRIX[1].xyz),
-		length(MODEL_MATRIX[2].xyz)
-	) * 0.5;
+	float dt = (t_far - t_near) / float(steps);
+	float w_dt = dt * (ray_len_w / ray_len);
+	vec3 half_ext = v_half_ext;
 	float ref_r = max(min(half_ext.x, half_ext.y), 0.15);
 
 	vec3 accum = vec3(0.0);
@@ -1015,7 +1062,7 @@ void fragment() {
 	vec3 c_tail = vec3(-0.07 * ref_r, ref_r * (0.28 + 0.34 * age_t), half_ext.z * (0.36 * st));
 	float r_tail = ref_r * (0.62 + 0.16 * age_t);
 
-	for (int i = 0; i < STEPS; i++) {
+	for (int i = 0; i < steps; i++) {
 		if (trans < 0.025) {
 			break;
 		}
@@ -1433,6 +1480,14 @@ var eye: Node3D                          # cockpit camera position, moves with t
 var rest_eye_local := Vector3.ZERO       # eye position in pod space at rest (Helmet-Cam anchor)
 var _ego_hidden_meshes: Array[MeshInstance3D] = []
 var _ego_hidden_active := false
+var dust_half_w := 0.0
+var dust_cockpit_z := -INF
+var dust_bounds_cached := false
+var _shadow_meshes: Array[GeometryInstance3D] = []
+var _shadow_on := true
+var _any_fire_trail_active := false
+var _ex_parts_init := false
+var _fire_nodes_tmp := []
 
 
 func _init() -> void:
@@ -1460,6 +1515,35 @@ func setup(i: int) -> void:
 	if not _build_original(int(pd.get("pod", -1)), int(pd.get("alt", -1))):
 		_build_placeholder()
 	_debris_emitted.resize(_turners.size())
+	_cache_perf_refs()
+
+
+func _cache_perf_refs() -> void:
+	var eng_max_x := 0.0
+	for side_i in _fire_eng.size():
+		var eng_node: Node3D = _fire_eng[side_i]
+		if eng_node != null and eng_node.visible:
+			var ebox := _box(eng_node, _lean)
+			eng_max_x = maxf(eng_max_x, maxf(absf(ebox.position.x), absf(ebox.end.x)))
+	dust_half_w = clampf(eng_max_x * 1.04, 1.35, 4.8) if eng_max_x > 0.6 else 0.0
+	if _cockpit_part != null:
+		var cbox := _box(_cockpit_part, _lean)
+		dust_cockpit_z = cbox.get_center().z + cbox.size.z * 0.22
+	else:
+		dust_cockpit_z = -INF
+	dust_bounds_cached = true
+	_shadow_meshes.clear()
+	_collect_shadow_meshes(self)
+	_shadow_on = true
+
+
+func _collect_shadow_meshes(n: Node) -> void:
+	for child in n.get_children():
+		if child is GeometryInstance3D:
+			var gi := child as GeometryInstance3D
+			if gi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+				_shadow_meshes.append(gi)
+		_collect_shadow_meshes(child)
 
 
 static func _load(id: int) -> OrigModel:
@@ -2247,6 +2331,7 @@ func _exhaust(pod: Pod) -> void:
 	# 46f2c0 has no race-state gate; on the grid the original's throttle is still 0 (its control
 	# code does not run yet, ours sets the 0.1 idle), so the nozzles stay dark until 'Go'.
 	if pod.locked:
+		_ex_parts_init = false
 		_side_p = Vector2.ZERO
 		for e: Array in _ex_parts:
 			e[0].visible = false
@@ -2280,51 +2365,57 @@ func _exhaust(pod: Pod) -> void:
 		cone_tint = Color(1.0, 0.78, 0.34)
 	elif pod.heat < 45.0:
 		cone_tint = cone_tint.lerp(Color(1.0, 0.22, 0.10), clampf((45.0 - pod.heat) / 35.0, 0.0, 1.0))
-	for e: Array in _ex_parts:
-		var pw: float = _side_p[e[3]]
-		var mats: Array[ShaderMaterial] = e[6]
-		var b := Basis.IDENTITY
-		if e[4]:
-			b.y *= 3.5 + 0.7 * _rng.randf() if boost else pw * (1.0 + 0.25 * _rng.randf())
-			if not mats.is_empty() and e[7] > 0.0:
-				var off: Vector2 = mats[0].get_shader_parameter("uv_offset")
-				off.x = fposmod(off.x + e[7], 1.0)
-				mats[0].set_shader_parameter("uv_offset", off)
-		else:
-			var sc := 1.0 + 0.2 * _rng.randf()
-			var rot := _t * 30.0
-			var a := 1.0
-			if pw < 0.25:
-				sc *= pw
-			if _disc_mode == 1:
-				sc = 1.0
-				rot = 0.0
-				a = 0.9 + 0.1 * _rng.randf()
-			elif _disc_mode == 2:
-				rot = 0.0
-			b = OrigModel.rd_rotation(0.0, 0.0, rot)
-			b.x *= sc
-			b.z *= sc
+	var q_fx := clampi(Controls.graphics_quality, 0, 2)
+	var light_d := 45.0 if q_fx == 0 else (60.0 if q_fx == 1 else 70.0)
+	var ex_start := 45.0 if q_fx == 0 else (55.0 if q_fx == 1 else 65.0)
+	var ex_span := 35.0 if q_fx == 0 else (40.0 if q_fx == 1 else 45.0)
+	var light_cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	var d2_cam := light_cam.global_position.distance_squared_to(pod.global_position) if light_cam != null else 0.0
+	var light_near := light_cam == null or d2_cam <= light_d * light_d
+	var ex_fade := 1.0 if light_cam == null else clampf(1.0 - (sqrt(d2_cam) - ex_start) / ex_span, 0.0, 1.0)
+	if ex_fade > 0.01 or not _ex_parts_init:
+		_ex_parts_init = true
+		for e: Array in _ex_parts:
+			var pw: float = _side_p[e[3]]
+			var mats: Array[ShaderMaterial] = e[6]
+			var b := Basis.IDENTITY
+			if e[4]:
+				b.y *= 3.5 + 0.7 * _rng.randf() if boost else pw * (1.0 + 0.25 * _rng.randf())
+				if not mats.is_empty() and e[7] > 0.0:
+					var off: Vector2 = mats[0].get_shader_parameter("uv_offset")
+					off.x = fposmod(off.x + e[7], 1.0)
+					mats[0].set_shader_parameter("uv_offset", off)
+			else:
+				var sc := 1.0 + 0.2 * _rng.randf()
+				var rot := _t * 30.0
+				var a := 1.0
+				if pw < 0.25:
+					sc *= pw
+				if _disc_mode == 1:
+					sc = 1.0
+					rot = 0.0
+					a = 0.9 + 0.1 * _rng.randf()
+				elif _disc_mode == 2:
+					rot = 0.0
+				b = OrigModel.rd_rotation(0.0, 0.0, rot)
+				b.x *= sc
+				b.z *= sc
+				for mat in mats:
+					mat.set_shader_parameter("prim", Vector4(1.0, 1.0, 1.0, a))
 			for mat in mats:
-				mat.set_shader_parameter("prim", Vector4(1.0, 1.0, 1.0, a))
-		for mat in mats:
-			mat.set_shader_parameter("emission_boost", 0.0)
-			mat.set_shader_parameter("tint", Vector3(cone_tint.r, cone_tint.g, cone_tint.b))
-			mat.set_shader_parameter("opacity", 0.0)
-		e[1].set_node_basis(e[2], b)
-		var n: Node3D = e[0]
-		n.visible = true
-		for c: Node3D in e[5]:
-			c.transform = n.transform
-			c.visible = true
+				mat.set_shader_parameter("emission_boost", 0.0)
+				mat.set_shader_parameter("tint", Vector3(cone_tint.r, cone_tint.g, cone_tint.b))
+				mat.set_shader_parameter("opacity", 0.0)
+			e[1].set_node_basis(e[2], b)
+			var n: Node3D = e[0]
+			n.visible = true
+			for c: Node3D in e[5]:
+				c.transform = n.transform
+				c.visible = true
 	var ex_outer := col
 	var core_inner := Color(1.0, 0.84, 0.42).lerp(Color(1.0, 0.97, 0.84), 0.95 if boost else 0.0)
 	if pod.heat < 45.0 and not boost:
 		core_inner = core_inner.lerp(Color(1.0, 0.68, 0.28), clampf((45.0 - pod.heat) / 35.0, 0.0, 0.85))
-	var light_cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var d2_cam := light_cam.global_position.distance_squared_to(pod.global_position) if light_cam != null else 0.0
-	var light_near := light_cam == null or d2_cam <= 70.0 * 70.0
-	var ex_fade := 1.0 if light_cam == null else clampf(1.0 - (sqrt(d2_cam) - 65.0) / 45.0, 0.0, 1.0)
 	for i in _lights.size():
 		var pw: float = _side_p[_light_side[i]]
 		var l_vis := light_near and _exhausts[i].visible and not pod.dead and not pod.exploding
@@ -2733,22 +2824,27 @@ func _sync_interpolated_fx(delta: float) -> void:
 				tr.has_live = false
 			if tr.has_live or tr.count >= 2:
 				dirty_trails = true
-		for k in _fire_trails.size():
-			var ft: ContrailTrack = _fire_trails[k]
-			ft.step(step_dt)
-			var cfg: Dictionary = _fire_emit_cfg[k] if k < _fire_emit_cfg.size() else {}
-			var side := k / 4
-			if bool(cfg.get("active", false)) and side < _eng_fx_mounts.size() and _eng_fx_mounts[side].is_inside_tree():
-				var local_a := cfg.local_anchor as Vector3
-				var wp := _eng_fx_mounts[side].get_global_transform_interpolated() * local_a
-				ft.aspect = 1.0
-				ft.local_anchor = local_a
-				ft.push_anchor(wp, cfg.emit_vel as Vector3, cfg.col as Color, float(cfg.w0), float(cfg.w1),
-						float(cfg.life), float(cfg.step_dist), float(cfg.step_time))
-			else:
-				ft.has_live = false
-			if ft.has_live or ft.count >= 2:
-				dirty_trails = true
+		if _any_fire_trail_active:
+			var any_ft := false
+			for k in _fire_trails.size():
+				var ft: ContrailTrack = _fire_trails[k]
+				ft.step(step_dt)
+				var cfg: Dictionary = _fire_emit_cfg[k] if k < _fire_emit_cfg.size() else {}
+				var side := k / 4
+				if bool(cfg.get("active", false)) and side < _eng_fx_mounts.size() and _eng_fx_mounts[side].is_inside_tree():
+					var local_a := cfg.local_anchor as Vector3
+					var wp := _eng_fx_mounts[side].get_global_transform_interpolated() * local_a
+					ft.aspect = 1.0
+					ft.local_anchor = local_a
+					ft.push_anchor(wp, cfg.emit_vel as Vector3, cfg.col as Color, float(cfg.w0), float(cfg.w1),
+							float(cfg.life), float(cfg.step_dist), float(cfg.step_time))
+					any_ft = true
+				else:
+					ft.has_live = false
+				if ft.has_live or ft.count >= 2:
+					dirty_trails = true
+					any_ft = true
+			_any_fire_trail_active = any_ft
 		if _trail_mi != null and (dirty_trails or _trail_active_tris > 0):
 			_flush_trails(1.0)
 	else:
@@ -2758,13 +2854,14 @@ func _sync_interpolated_fx(delta: float) -> void:
 				tr.live_pos = _exhausts[i].get_global_transform_interpolated() * tr.local_anchor
 			if tr.has_live or tr.count >= 2:
 				dirty_trails = true
-		for k in _fire_trails.size():
-			var ft: ContrailTrack = _fire_trails[k]
-			var side := k / 4
-			if ft.has_live and side < _eng_fx_mounts.size() and _eng_fx_mounts[side].is_inside_tree():
-				ft.live_pos = _eng_fx_mounts[side].get_global_transform_interpolated() * ft.local_anchor
-			if ft.has_live or ft.count >= 2:
-				dirty_trails = true
+		if _any_fire_trail_active:
+			for k in _fire_trails.size():
+				var ft: ContrailTrack = _fire_trails[k]
+				var side := k / 4
+				if ft.has_live and side < _eng_fx_mounts.size() and _eng_fx_mounts[side].is_inside_tree():
+					ft.live_pos = _eng_fx_mounts[side].get_global_transform_interpolated() * ft.local_anchor
+				if ft.has_live or ft.count >= 2:
+					dirty_trails = true
 		if dirty_trails and _trail_mi != null:
 			_flush_trails(frac)
 	for side in mini(_fire_sims.size(), _fire_boxes.size()):
@@ -2779,15 +2876,15 @@ func _sync_interpolated_fx(delta: float) -> void:
 func _sync_local_fire_box(sim: FirePlumeSim, box: MeshInstance3D, mat: ShaderMaterial, frac: float) -> void:
 	if sim == null or box == null or mat == null or not box.visible or sim.count < 2:
 		return
-	var nodes_u := []
-	nodes_u.resize(FIRE_VOL_NODES)
+	if _fire_nodes_tmp.size() != FIRE_VOL_NODES:
+		_fire_nodes_tmp.resize(FIRE_VOL_NODES)
 	for k in FIRE_VOL_NODES:
 		if k < sim.count:
 			var p: Vector3 = sim.prev_pos[k].lerp(sim.pos[k], frac)
-			nodes_u[k] = Vector4(p.x, p.y, p.z, sim.rad[k])
+			_fire_nodes_tmp[k] = Vector4(p.x, p.y, p.z, sim.rad[k])
 		else:
-			nodes_u[k] = Vector4(0.0, 0.0, 0.0, 0.0)
-	mat.set_shader_parameter("fire_nodes", nodes_u)
+			_fire_nodes_tmp[k] = Vector4(0.0, 0.0, 0.0, 0.0)
+	mat.set_shader_parameter("fire_nodes", _fire_nodes_tmp)
 
 
 func _step_hull_breaches(side: int, dt: float, kill: bool, near_cam: bool, status: PackedInt32Array,
@@ -3544,10 +3641,13 @@ func _exhaust_smoke_color(pod: Pod, side: int) -> Dictionary:
 
 
 func _exhaust_smoke(pod: Pod, dt: float) -> void:
+	var q_fx := clampi(Controls.graphics_quality, 0, 2)
+	var trail_start := 110.0 if q_fx == 0 else (165.0 if q_fx == 1 else 220.0)
+	var trail_span := 70.0 if q_fx == 0 else (95.0 if q_fx == 1 else 120.0)
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	var cam_dist := cam.global_position.distance_to(pod.global_position) if cam != null else 0.0
-	var trail_fade := clampf(1.0 - (cam_dist - 220.0) / 120.0, 0.0, 1.0)
-	var active := not pod.locked and not pod.dead and not pod.exploding and cam_dist <= 360.0 and not _exhausts.is_empty()
+	var trail_fade := clampf(1.0 - (cam_dist - trail_start) / trail_span, 0.0, 1.0)
+	var active := not pod.locked and not pod.dead and not pod.exploding and cam_dist <= (trail_start + trail_span + 20.0) and not _exhausts.is_empty()
 	if _trails.size() != _exhausts.size():
 		_trails.clear()
 		_trail_emit_cfg.clear()
@@ -3575,6 +3675,7 @@ func _exhaust_smoke(pod: Pod, dt: float) -> void:
 			_trail_mi.multimesh.visible_instance_count = 0
 		_trail_active_tris = 0
 		_trails_interp_driven = false
+		_any_fire_trail_active = false
 		return
 	_ensure_trail_mesh()
 	_trail_mat.set_shader_parameter("dist_fade", trail_fade)
@@ -3647,10 +3748,26 @@ func _exhaust_smoke(pod: Pod, dt: float) -> void:
 
 
 func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: float, interp_driven := false) -> void:
+	var has_hull_fire := _any_fire_trail_active
+	if not has_hull_fire:
+		for s_idx in 2:
+			if _hull_burn_mask[s_idx] != 0 or (_fire_sims.size() > s_idx and _fire_sims[s_idx].count >= 2):
+				has_hull_fire = true
+				break
+			if _hull_breaches.size() > s_idx:
+				for b: Dictionary in _hull_breaches[s_idx]:
+					if bool(b.get("active", false)):
+						has_hull_fire = true
+						break
+			if has_hull_fire:
+				break
+	if not has_hull_fire:
+		return
 	var pod_back := pod.global_basis.z.normalized()
 	var pod_world_vel := pod.velocity_dir * Pod.UNIT
 	var air_speed := pod_world_vel.length()
 	var wind_t := clampf(air_speed / 55.0, 0.0, 1.0)
+	var any_ft := false
 	for side in 2:
 		var mnt: Node3D = _eng_fx_mounts[side] if side < _eng_fx_mounts.size() else null
 		var mnt_on := mnt != null and mnt.visible and not pod.dead and not pod.exploding and not pod.invincible
@@ -3710,6 +3827,7 @@ func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: floa
 					step_dist = step_dist,
 					step_time = 0.024,
 				}
+				any_ft = true
 				if not interp_driven:
 					ft.aspect = 1.0
 					ft.local_anchor = local_anchor
@@ -3719,6 +3837,9 @@ func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: floa
 				_fire_emit_cfg[cfg_idx] = {active = false}
 				if not interp_driven:
 					ft.has_live = false
+			if ft.has_live or ft.count >= 2:
+				any_ft = true
+	_any_fire_trail_active = any_ft
 
 
 func _append_trail_track(tr: ContrailTrack, fallback_back: Vector3, segs: int, interp_frac := 1.0) -> int:
@@ -4329,6 +4450,7 @@ func _binder(mesh: BoxMesh, at: Vector3) -> Node3D:
 ## plasma-lightning shader + hull omni light.
 func _binder_model(parent: Node3D) -> OrigModel:
 	var beam := OrigModel.create(BINDER_MODEL)
+	beam.animate = false
 	if beam.nodes.size() > 2:
 		beam.nodes[2].visible = false
 	for mi: MeshInstance3D in beam.find_children("*", "MeshInstance3D", true, false):
@@ -4526,6 +4648,17 @@ static func _box(n: Node3D, anc: Node, hidden := false) -> AABB:
 
 func animate(pod: Pod, dt: float) -> void:
 	_t += dt
+	var q_fx := clampi(Controls.graphics_quality, 0, 2)
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	var d2_cam := cam.global_position.distance_squared_to(pod.global_position) if cam != null else 0.0
+	var shadow_d := 65.0 if q_fx == 0 else (140.0 if q_fx == 1 else 250.0)
+	var want_shadow := (not pod.ai) or cam == null or d2_cam <= shadow_d * shadow_d
+	if want_shadow != _shadow_on:
+		_shadow_on = want_shadow
+		var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_shadow else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		for gi: GeometryInstance3D in _shadow_meshes:
+			if is_instance_valid(gi):
+				gi.cast_shadow = mode
 	if not pod.dead:
 		var live_v := pod.velocity_dir * Pod.UNIT
 		if live_v.length_squared() < 0.25 and absf(pod.speed_value) > 1.0:
@@ -4536,7 +4669,9 @@ func animate(pod: Pod, dt: float) -> void:
 	_bank(pod, dt)
 	_engines(pod, dt)
 	_cockpit(pod, dt)
-	_steer(pod, dt)
+	var steer_d := 45.0 if q_fx == 0 else (80.0 if q_fx == 1 else 130.0)
+	if not pod.ai or cam == null or d2_cam <= steer_d * steer_d:
+		_steer(pod, dt)
 	_exhaust(pod)
 
 	# Dead or invincible: the pod's lighting runs a 4 Hz sawtooth from bright to black.
@@ -4574,12 +4709,14 @@ func animate(pod: Pod, dt: float) -> void:
 	if not _fire_eng.is_empty():
 		_engine_fire(pod, dt)
 	_exhaust_smoke(pod, dt)
-	if not _cables.is_empty():
+	var cable_d := 65.0 if q_fx == 0 else (100.0 if q_fx == 1 else 140.0)
+	if not _cables.is_empty() and (not pod.ai or cam == null or d2_cam <= cable_d * cable_d):
 		_stretch_cables(pod)
 	if not _binders.is_empty():
 		_place_binders(pod)
 	for light: OmniLight3D in _binder_lights:
-		light.global_position = (light.get_parent() as Node3D).global_position
+		if light.visible:
+			light.global_position = (light.get_parent() as Node3D).global_position
 	if not _fire_eng.is_empty():
 		_flame_fire(pod, dt)
 		_crash_fire(pod, dt)
@@ -4663,15 +4800,31 @@ func _edge_push(p: Vector3) -> Vector3:
 # length by 8s and to full width by 0.1s. The original's G counts from the pre-race sweep,
 # staggered 0.1 s per racer; here the model's own clock.
 func _place_binders(pod: Pod = null) -> void:
+	var q_fx := clampi(Controls.graphics_quality, 0, 2)
+	var binder_start := 45.0 if q_fx == 0 else (65.0 if q_fx == 1 else 75.0)
+	var binder_span := 30.0 if q_fx == 0 else (40.0 if q_fx == 1 else 50.0)
+	var binder_light_d2 := 1600.0 if q_fx == 0 else (3025.0 if q_fx == 1 else 4900.0)
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	var d2_cam := cam.global_position.distance_squared_to(global_position) if cam != null else 0.0
+	var d_cam := sqrt(d2_cam) if cam != null else 0.0
+	var dist_fade := 1.0 if cam == null else clampf(1.0 - (d_cam - binder_start) / binder_span, 0.0, 1.0)
+	var light_near := cam == null or d2_cam <= binder_light_d2
+	if dist_fade <= 0.01 and cam != null:
+		for ent: Dictionary in _coupling_entries:
+			(ent.box as MeshInstance3D).visible = false
+			var bl := ent.light as OmniLight3D
+			bl.visible = false
+			bl.light_energy = 0.0
+		for bd: Array in _binders:
+			for mi: Node3D in (bd[0] as Node3D).get_children():
+				mi.visible = false
+		return
 	var root := _origs[0]._root
 	var up := (root.global_basis.inverse() * Vector3.UP).normalized() if is_inside_tree() else Vector3.BACK
 	var e: Array = BINDER_END[_row]
 	var s := _t * _t
 	var w := minf(8.0 * s, 1.0)
 	var h := minf(0.1 * s, 1.0)
-	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var d_cam := cam.global_position.distance_to(global_position) if cam != null else 0.0
-	var dist_fade := 1.0 if cam == null else clampf(1.0 - (d_cam - 75.0) / 50.0, 0.0, 1.0)
 	var load := 1.0
 	if pod != null:
 		var pwr := clampf(pod.throttle, 0.0, 1.0)
@@ -4704,8 +4857,11 @@ func _place_binders(pod: Pod = null) -> void:
 				cmat.set_shader_parameter("power_load", load)
 				cmat.set_shader_parameter("startup", startup)
 				cmat.set_shader_parameter("dist_fade", dist_fade)
-				if s >= 0.01:
+				light.visible = s >= 0.01 and light_near
+				if light.visible:
 					light.light_energy = clampf((1.05 + 0.34 * load) * (0.86 + 0.28 * sin(_t * 47.0 + seed_v * 11.0)), 0.60, 2.1)
+				else:
+					light.light_energy = 0.0
 
 
 # swrRace_BuildStretchedQuad 0x46f0e0: each cable runs from its point on the cockpit to its point
@@ -4739,6 +4895,12 @@ func _stretch_cables(pod: Pod) -> void:
 # (AI 300, both capped at 80) at 5/s; the change kicks the rest of the tilt by −0.2·Δ. In the
 # original AlignToSurface pulls that rest back; here it decays at 5/s (approximation).
 func _bank(pod: Pod, dt: float) -> void:
+	if pod.zon or pod.zoff:
+		var decay := exp(-10.0 * dt)
+		_tilt_target *= decay
+		_tilt_rest *= decay
+		_lean.rotation.z = -deg_to_rad(_tilt_target + _tilt_rest)
+		return
 	var max_angle := 70.0 if pod.controller is PodController.Player else 300.0
 	var prev := _tilt_target
 	var t := clampf(-pod.turn_rate / maxf(pod.stats.max_turn_rate, 0.001) * max_angle, -80.0, 80.0)
@@ -4799,7 +4961,8 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	var r := cur.inverse() * mix
 	_d[2] = Transform3D(r, _pivots[2] - r * _pivots[2]) * _d[2]
 	var rel := cur * _pivots[2]
-	var g := cur.y.dot(Vector3.DOWN)
+	var grav_dir := -pod.global_basis.y.normalized() if pod.zon else Vector3.DOWN
+	var g := cur.y.dot(grav_dir)
 	if not _spring_on:
 		_spring_on = true
 		_spring_pos = rel
@@ -4817,7 +4980,7 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	_spring_pos += _spring_vel * dt
 	var off := cur.inverse() * (_spring_pos - cur * _pivots[2])
 	_d[2].origin += off.limit_length(_slack * Pod.UNIT)
-	var p := clampf(-2.0 * (_spring_vel / Pod.UNIT).dot(Vector3.DOWN), -50.0, 50.0)
+	var p := clampf(-2.0 * (_spring_vel / Pod.UNIT).dot(grav_dir), -50.0, 50.0)
 	if _ego_hidden_active:
 		p = clampf(p * 0.15, -4.5, 4.5)
 	_turn(2, Vector3.RIGHT, p)
@@ -4826,7 +4989,7 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	# 0x47143c: the slower the pod, the further the cockpit sinks toward the ground under the
 	# pod's centre (shadow point 0, pod+0x12c8; −100000 without ground): t = 1 − speed·0.005,
 	# 0.5·clamp(Δz·t², ±12) units, kept in pod+0x19b4 for the camera height.
-	var t := clampf(1.0 - pod.speed_value * 0.005, 0.0, 1.0)
+	var t := 0.0 if (pod.zon or pod.zoff) else clampf(1.0 - pod.speed_value * 0.005, 0.0, 1.0)
 	var sag := 0.0
 	if t > 0.0:
 		var cy := (_lean.global_transform * (_d[2] * _pivots[2])).y / Pod.UNIT

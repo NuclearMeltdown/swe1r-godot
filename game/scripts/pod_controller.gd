@@ -108,11 +108,15 @@ class Autopilot extends PodController:
 		i.repair = pod.damage_left > 0.6 or pod.damage_right > 0.6
 		# swrRace_UpdateAIGlidePitch: below the racing line and high up -> nose up, glide;
 		# in Oovo IV Zero-G tunnels, steer vertical 3D pitch toward the tube spline ahead.
-		if pod.zon:
-			var p_err := atan2(local.y, maxf(-local.z, 1.0))
-			i.pitch = clampf(-p_err * 2.2, -1.0, 1.0)
+		if pod.zon or pod.zoff:
+			i.steer *= 0.45
+			i.brake = 0.0
+			i.throttle = 1.0
 			i.nose_down = false
 			i.boost = false
+			if pod.zon:
+				var p_err := atan2(local.y, maxf(-local.z, 1.0))
+				i.pitch = clampf(-p_err * 1.4, -1.0, 1.0)
 		elif (pod.global_position - line.origin).dot(line.basis.y) < 0.0 and (pod.airborne or pod.ground_dist > 400.0):
 			i.pitch = -1.0
 			i.nose_down = false
@@ -202,6 +206,10 @@ class Racer extends Autopilot:
 	var _on_cliff := false               # centerline has floor ahead while flanks drop off
 	var _plan_pts := PackedVector3Array()
 	var _plan_age := 0
+	var _curv_dist := PackedFloat32Array()
+	var _curv_lim := PackedFloat32Array()
+	var _cand_order := PackedFloat32Array()
+	var _ck_floor: Array[bool] = []
 	var _plan_brake := false
 	var _plan_lift := false
 	var _plan_corner_soon := false
@@ -310,19 +318,30 @@ class Racer extends Autopilot:
 				_update_fork_choice(pod, worst, burning)
 		var v := pod.speed_value
 		_frame += 1
-		var replan := pod.cursor != null and _own != null and (_plan_pts.is_empty() or _frame % 2 == 0)
+		var cam: Camera3D = pod.get_viewport().get_camera_3d() if (pod.ai and pod.is_inside_tree()) else null
+		var far_ai := pod.ai and cam != null and cam.global_position.distance_squared_to(pod.global_position) > 140.0 * 140.0
+		var replan_int := 4 if far_ai else 2
+		var replan := pod.cursor != null and _own != null and (_plan_pts.is_empty() or _frame % replan_int == 0)
 		if replan:
 			var horizon := clampf(v * 4.0, 300.0, 3000.0)
 			_plan_pts = _sample(pod, horizon)
 			_plan_age = 0
 		else:
 			_plan_age += 1
-		var lat_interval := 2 if v > 520.0 else 3
-		if avoid and _plan_pts.size() > 4 and _frame % lat_interval == 0:
-			_choose_lateral(pod, _plan_pts, worst, burning, float(lat_interval) / Pod.FRAME_RATE)
-		if _plan_pts.size() > 4 and _frame % 3 == 1:
-			_gap = _find_gap(pod, _plan_pts, v * 3.0)
-			_climb = _find_climb(_plan_pts)
+		var lat_interval := 6 if far_ai else (2 if v > 520.0 else 3)
+		var gap_interval := 6 if far_ai else 3
+		if pod.zon or pod.zoff:
+			lateral = 0.0
+			_hazard = INF
+			_gap = INF
+			_climb = INF
+			_on_cliff = false
+		else:
+			if avoid and _plan_pts.size() > 4 and _frame % lat_interval == 0:
+				_choose_lateral(pod, _plan_pts, worst, burning, float(lat_interval) / Pod.FRAME_RATE)
+			if _plan_pts.size() > 4 and _frame % gap_interval == 1:
+				_gap = _find_gap(pod, _plan_pts, v * 3.0)
+				_climb = _find_climb(_plan_pts)
 		var pts_off := int(roundf(float(_plan_age) * v / (Pod.FRAME_RATE * STEP)))
 		var i := _steer_read(pod, _plan_pts, pts_off)
 		if pod.cursor == null or _own == null:
@@ -348,10 +367,10 @@ class Racer extends Autopilot:
 			# Corner limits along the line ahead, far enough to stop from the boosted speed.
 			var w := clampi(int(v * 0.2 / STEP), 2, 8)
 			var n_curv := maxi(pts.size() - 2 * w, 0)
-			var dist := PackedFloat32Array()
-			var lim := PackedFloat32Array()
-			dist.resize(n_curv)
-			lim.resize(n_curv)
+			_curv_dist.resize(n_curv)
+			_curv_lim.resize(n_curv)
+			var dist := _curv_dist
+			var lim := _curv_lim
 			# The bend over the stretch the pod covers in about 0.2 s: at speed it smooths out small
 			# wiggles of the center line with the width of the track, as a player's line does.
 			for j_c in n_curv:
@@ -427,9 +446,10 @@ class Racer extends Autopilot:
 		if not pod.airborne and not pod.boosting and not i.nose_down and not leap \
 				and absf(i.steer) > 0.72 and (brake_now or lift):
 			i.pitch = -0.65
-		# Human-like forward wall-collision reflex (30 Hz active at physics rate).
-		if not pod.airborne and not jumping and v > 260.0 and pod.velocity_dir.length_squared() > 1.0:
-			_wall_reflex(pod, i, v)
+		# Human-like forward wall-collision reflex (30 Hz active near camera, 15 Hz when far).
+		if not pod.airborne and not pod.zon and not pod.zoff and not jumping and v > 260.0 and pod.velocity_dir.length_squared() > 1.0:
+			if not far_ai or _frame % 2 == 0:
+				_wall_reflex(pod, i, v)
 			if _reflex_hit:
 				i.nose_down = false
 				i.boost = false
@@ -451,11 +471,14 @@ class Racer extends Autopilot:
 				i.taunt = true
 				_flame_taps -= 1
 				_flame_gap = 3
-		if pod.zon:
-			var err_y := atan2(_last_local.y, maxf(-_last_local.z, 1.0))
-			i.pitch = clampf(-err_y * 2.2, -1.0, 1.0)
+		if pod.zon or pod.zoff:
 			i.nose_down = false
 			i.boost = false
+			i.brake = 0.0
+			i.throttle = 1.0
+			if pod.zon:
+				var err_y := atan2(_last_local.y, maxf(-_last_local.z, 1.0))
+				i.pitch = clampf(-err_y * 1.4, -1.0, 1.0)
 		elif (pod.global_position / Pod.UNIT - _line_point()).y < 0.0 and (pod.airborne or pod.ground_dist > 400.0):
 			i.pitch = -1.0
 			i.nose_down = false
@@ -688,13 +711,27 @@ class Racer extends Autopilot:
 		var idx: Array[int] = []
 		for d in [reach * 0.35, reach * 0.7, reach]:
 			idx.append(mini(int(d / STEP), pts.size() - 2))
-		var order := OFFSETS.duplicate()
+		var off_n := OFFSETS.size()
+		var extra_n := 4 if _stuck_t > 1.2 else 0
+		_cand_order.resize(off_n + extra_n)
+		for k_o in off_n:
+			_cand_order[k_o] = OFFSETS[k_o]
 		var cornering := _limit < pod.speed_value * 1.55
-		if cornering:
-			# Before/during corners, pull smoothly back toward the road centre away from outer walls.
-			order.sort_custom(func(x: float, y: float) -> bool: return absf(x) < absf(y))
-		else:
-			order.sort_custom(func(x: float, y: float) -> bool: return absf(x - lateral) < absf(y - lateral))
+		if not cornering:
+			# Insertion sort by distance to current lateral without lambda/array allocations.
+			for k_i in range(1, off_n):
+				var val := _cand_order[k_i]
+				var d_val := absf(val - lateral)
+				var j_s := k_i - 1
+				while j_s >= 0 and absf(_cand_order[j_s] - lateral) > d_val:
+					_cand_order[j_s + 1] = _cand_order[j_s]
+					j_s -= 1
+				_cand_order[j_s + 1] = val
+		if extra_n > 0:
+			_cand_order[off_n + 0] = -32.0
+			_cand_order[off_n + 1] = 32.0
+			_cand_order[off_n + 2] = -40.0
+			_cand_order[off_n + 3] = 40.0
 		# Slower or side-by-side non-target pods block the offsets they sit on (bump radius 10).
 		var fwd := pts[idx[0]] - pts[0]
 		fwd = Vector3(fwd.x, 0.0, fwd.z).normalized()
@@ -769,10 +806,12 @@ class Racer extends Autopilot:
 		var center := -1.0
 		var launch_grace := _race_t < 2.5
 		var clear_dist := 18.5 if launch_grace else 14.5
-		var candidates := order
-		if _stuck_t > 1.2:
-			candidates.append_array([-32.0, 32.0, -40.0, 40.0])
-		for off: float in candidates:
+		_ck_floor.resize(ck_pts.size())
+		if ck_pts.size() > 0:
+			_ck_floor[0] = center_floor
+			for m_f in range(1, ck_pts.size()):
+				_ck_floor[m_f] = _has_floor(space, mask, ck_pts[m_f], pod.up)
+		for off: float in _cand_order:
 			if cornering and absf(off) > 12.0 and found:
 				break
 			var clear := true
@@ -781,7 +820,7 @@ class Racer extends Autopilot:
 					clear = false
 			if not clear:
 				continue
-			var free := _path_free_cached(space, mask, pts, idx, ck_pts, here, off, pod.up, half_w)
+			var free := _path_free_cached(space, mask, pts, idx, ck_pts, here, off, pod.up, half_w, _ck_floor)
 			if off == 0.0:
 				center = free
 			clear = free == INF
@@ -796,7 +835,7 @@ class Racer extends Autopilot:
 				best = off
 		if not found and narrow_cliff:
 			if center < 0.0:
-				center = _path_free_cached(space, mask, pts, idx, ck_pts, here, 0.0, pod.up, half_w)
+				center = _path_free_cached(space, mask, pts, idx, ck_pts, here, 0.0, pod.up, half_w, _ck_floor)
 			if center == INF:
 				best = 0.0
 				found = true
@@ -810,7 +849,7 @@ class Racer extends Autopilot:
 		# A face on the line itself (a narrow ramp, a rock): the sidestep round it can cut close,
 		# so the pod passes it slow enough that a graze does not blow an engine.
 		if center < 0.0:
-			center = _path_free_cached(space, mask, pts, idx, ck_pts, here, 0.0, pod.up, half_w)
+			center = _path_free_cached(space, mask, pts, idx, ck_pts, here, 0.0, pod.up, half_w, _ck_floor)
 		_hazard = center
 		# An S-step of the sideways gap over the way to the first checkpoint bends by about 4Δ/d².
 		var d := maxf(here.distance_to(pts[idx[0]]), 20.0)
@@ -826,7 +865,7 @@ class Racer extends Autopilot:
 
 	static func _path_free_cached(space: PhysicsDirectSpaceState3D, mask: int, pts: PackedVector3Array,
 			idx: Array[int], ck_pts: PackedVector3Array, here: Vector3, off: float,
-			up := Vector3.UP, half_w := CLEAR) -> float:
+			up := Vector3.UP, half_w := CLEAR, ck_floor: Array[bool] = []) -> float:
 		var free := 0.0
 		var from := here
 		for m_i in idx.size():
@@ -834,7 +873,8 @@ class Racer extends Autopilot:
 			var c := ck_pts[m_i]
 			var r := (pts[k + 1] - pts[k]).cross(Vector3.UP).normalized()
 			var p := c + r * off
-			if absf(off) > 0.5 and _has_floor(space, mask, c, up) and not _has_floor(space, mask, p, up):
+			var has_c := ck_floor[m_i] if m_i < ck_floor.size() else _has_floor(space, mask, c, up)
+			if absf(off) > 0.5 and has_c and not _has_floor(space, mask, p, up):
 				return free
 			if _blocked(space, mask, c, p + r * signf(off) * half_w, up) or _blocked(space, mask, from, p, up) \
 					or _blocked(space, mask, from + up * TOP, p + up * TOP, up) \

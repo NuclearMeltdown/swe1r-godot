@@ -83,14 +83,14 @@ func _ready() -> void:
 
 	p = fresh()
 	p.up = Vector3.DOWN
-	p.zoff = true
+	p.zon = true
 	p._wall_collision(Vector3(0.7, 0.0, 0.7), 1.0 / 60.0)
 	check(p.velocity_collision.distance_to(Vector3(53.033005, 0.0, 53.033005)) < 0.01,
-			"zoff wall collision velocity mismatch: %s" % p.velocity_collision)
+			"zon wall collision velocity mismatch: %s" % p.velocity_collision)
 	check(absf(p.turn_modifier - 155.330078) < 0.01,
-			"zoff inverted gravity wall turn_modifier mismatch: %.6f" % p.turn_modifier)
+			"zon inverted gravity wall turn_modifier mismatch: %.6f" % p.turn_modifier)
 	p.free()
 
 	if not failed:
-		print("PASS wall collision: head-on cooldown, magnet skip, banked up-plane, and zoff polarity")
+		print("PASS wall collision: head-on cooldown, magnet skip, banked up-plane, and zon polarity")
 	get_tree().quit(1 if failed else 0)

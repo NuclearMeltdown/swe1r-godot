@@ -410,9 +410,35 @@ func _chase(dt: float, spec_idx: int = -1) -> void:
 	var k := 1.0 - pow(0.5, dt * Pod.FRAME_RATE)  # halved toward the new value each frame
 	_trail += (trail - _trail) * k
 	_height += (height - _height) * k
-	# Our own: the heading follows with a soft lag, the height is world up.
-	_rot = _rot.slerp(target.global_basis.get_rotation_quaternion(), 1.0 - exp(-7.0 * dt))
+	# Follow the pod in 3D during Zero-G (swrObjcMan_UpdateChaseCamera 0x452b0b / 0x453055);
+	# otherwise keep the heading lagged and level the horizon against world UP.
+	var zero_g := target.zon or target.zoff
+	var tgt_b := target.global_basis.orthonormalized()
+	_rot = _rot.slerp(tgt_b.get_rotation_quaternion(), 1.0 - exp(-7.0 * dt))
 	var b := Basis(_rot)
+	var pod_up := tgt_b.y
+	if zero_g:
+		if spec_idx >= 0:
+			var right_3d := fwd.cross(pod_up)
+			right_3d = right_3d.normalized() if right_3d.length_squared() > 1e-6 else tgt_b.x
+			var horiz3 := Vector3.ZERO
+			match spec_idx:
+				0: horiz3 = -0.9 * _trail * right_3d
+				1: horiz3 = -0.8 * _trail * fwd
+				2: horiz3 = 0.6 * _trail * right_3d
+				_: horiz3 = 0.7 * _trail * fwd
+			global_position = target.global_position + horiz3 * Pod.UNIT + pod_up * _height * Pod.UNIT
+		else:
+			var prev_back := (global_position - target.global_position)
+			prev_back -= pod_up * prev_back.dot(pod_up)
+			var back_3d := b.z if prev_back.length_squared() < 1e-4 else prev_back.normalized().lerp(tgt_b.z, 1.0 - exp(-7.0 * dt)).normalized()
+			global_position = target.global_position + back_3d * _trail * Pod.UNIT + pod_up * _height * Pod.UNIT
+		var aim_3d := target.global_position + pod_up * _height * Pod.UNIT * 0.3 + fwd * target.slide * 20.0 * Pod.UNIT
+		if not global_position.is_equal_approx(aim_3d):
+			var d3 := (aim_3d - global_position).normalized()
+			var up3 := pod_up if absf(d3.dot(pod_up)) < 0.99 else tgt_b.x
+			look_at(aim_3d, up3)
+		return
 	if spec_idx >= 0:
 		# swrObjcMan_UpdateCamera 0x452deb..0x452e4e: 4 fixed spectator chase angles around the pod.
 		var fwd_flat := Vector3(fwd.x, 0.0, fwd.z)
@@ -458,10 +484,13 @@ func _first_person_mode(cam_mode: Mode) -> void:
 		if id == 14:
 			h *= 0.3
 	var p := target.global_position
-	if id == 14:
+	if not (target.zon or target.zoff):
+		if id == 14:
+			p += b.y * h * Pod.UNIT
+		else:
+			p.y += b.y.y * h * Pod.UNIT
+	elif id == 14:
 		p += b.y * h * Pod.UNIT
-	else:
-		p.y += b.y.y * h * Pod.UNIT
 	if id == 10:
 		p -= b.z * 3.0 * Pod.UNIT
 	global_transform = Transform3D(b, p)
@@ -480,6 +509,11 @@ func _cockpit(dt: float) -> void:
 	_set_cockpit_active(true)
 	_cockpit_snapped = false
 	var t := e.global_transform.orthonormalized()
+	if target.zon or target.zoff:
+		_cockpit_roll_prev = 0.0
+		_cockpit_roll = 0.0
+		global_transform = t
+		return
 	var cam_pos := t.origin
 	var fwd := -t.basis.z.normalized()
 	var ref_up := target.up.normalized() if (target.zon or target.magnet) else Vector3.UP
@@ -516,9 +550,13 @@ func _process(_dt: float) -> void:
 	var pod_xf := target.get_global_transform_interpolated().orthonormalized()
 	var cam_pos := e_xf.origin
 	var fwd := -e_xf.basis.z.normalized()
-	var ref_up := target.up.normalized() if (target.zon or target.magnet) else Vector3.UP
-	var roll := lerpf(_cockpit_roll_prev, _cockpit_roll, f)
-	var b := e_xf.basis if absf(fwd.dot(ref_up)) > 0.99 else Basis.looking_at(fwd, ref_up.rotated(fwd, -roll))
+	var b: Basis
+	if target.zon or target.zoff:
+		b = e_xf.basis
+	else:
+		var ref_up := target.up.normalized() if target.magnet else Vector3.UP
+		var roll := lerpf(_cockpit_roll_prev, _cockpit_roll, f)
+		b = e_xf.basis if absf(fwd.dot(ref_up)) > 0.99 else Basis.looking_at(fwd, ref_up.rotated(fwd, -roll))
 	if _looking:
 		b = Basis(-b.x, b.y, -b.z)
 	if _freeing:

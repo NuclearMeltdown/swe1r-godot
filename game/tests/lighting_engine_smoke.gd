@@ -442,9 +442,9 @@ func _check_volumetric_dust() -> void:
 			avg_ex += ex.global_position
 		rear_ref = avg_ex / float(pod._model._exhausts.size())
 	var behind_count := 0
-	for p: Dictionary in dust._puffs:
-		if float(p.get("age", 99.0)) < float(p.get("dur", 0.0)):
-			if ((p.pos as Vector3) - rear_ref).dot(pod.global_basis.z) > 0.0:
+	for i in dust._puff_count:
+		if dust._p_age[i] < dust._p_dur[i]:
+			if (dust._p_pos[i] - rear_ref).dot(pod.global_basis.z) > 0.0:
 				behind_count += 1
 	check(behind_count >= 2 and behind_count == dust._mm.multimesh.visible_instance_count,
 			"Dust puffs must spawn strictly behind the pod engines (behind=%d total=%d)" % [behind_count, dust._mm.multimesh.visible_instance_count])
@@ -678,12 +678,11 @@ func _check_v3_vfx_ssr_and_lighting() -> void:
 	dust._kick(pod, {slots = []}, 0.016)
 	dust._tick_puffs(0.016)
 	var ice_puffs := 0
-	for p: Dictionary in dust._puffs:
-		if float(p.get("age", 99.0)) < float(p.get("dur", 0.0)) and int(p.get("kind", 0)) == 3:
+	for i in dust._puff_count:
+		if dust._p_age[i] < dust._p_dur[i] and int(dust._p_kind[i]) == 3:
 			ice_puffs += 1
 	check(ice_puffs >= 2, "Ando Prime sheer ice (0x1824) must emit crisp ice-crystal puffs (got %d)" % ice_puffs)
-	for p: Dictionary in dust._puffs:
-		p.age = 999.0; p.dur = 0.0
+	dust.clear_puffs()
 	dust._tick_puffs(0.016)
 	pod.terrain_mesh = 2
 	dust._kick(pod, {slots = []}, 0.016)
@@ -703,17 +702,17 @@ func _check_v3_vfx_ssr_and_lighting() -> void:
 	dust._tick_puffs(0.016)
 	var aq_water_puffs := 0
 	var pre_vy := 0.0
-	var found_p: Dictionary = {}
-	for p: Dictionary in dust._puffs:
-		if float(p.get("age", 99.0)) < float(p.get("dur", 0.0)) and bool(p.get("water", false)):
+	var found_idx := -1
+	for i in dust._puff_count:
+		if dust._p_age[i] < dust._p_dur[i] and int(dust._p_kind[i]) == 2:
 			aq_water_puffs += 1
-			if found_p.is_empty():
-				found_p = p
-				pre_vy = (p.vel as Vector3).y
+			if found_idx < 0:
+				found_idx = i
+				pre_vy = dust._p_vel[i].y
 	check(aq_water_puffs >= 2, "Aquilaris water (0x1100) must emit water spray puffs (got %d)" % aq_water_puffs)
-	if not found_p.is_empty():
+	if found_idx >= 0:
 		dust._tick_puffs(0.05)
-		check((found_p.vel as Vector3).y < pre_vy, "Water spray puffs must drop under gravity rather than float upward like dry dust")
+		check(found_idx < dust._puff_count and int(dust._p_kind[found_idx]) == 2 and dust._p_vel[found_idx].y < pre_vy, "Water spray puffs must drop under gravity rather than float upward like dry dust")
 	dust.planet = 4
 	pod.terrain_mesh = 4
 	dust._kick(pod, {slots = []}, 0.016)

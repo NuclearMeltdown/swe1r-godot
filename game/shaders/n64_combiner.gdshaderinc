@@ -108,11 +108,17 @@ vec4 sample_n64_tex(vec2 uv) {
 	if (n64_tex_filter == 1) {
 		return textureGrad(tex, wrap_uv(uv), dx, dy);
 	}
+#ifdef N64_SKY
+	return textureGrad(tex, wrap_uv(uv), dx, dy);
+#endif
 	float foot = min(length(dx * ts), length(dy * ts));
+	vec4 c = textureGrad(tex, wrap_uv(uv), dx, dy);
+	if (foot > 1.8) {
+		return c;
+	}
 	float detail = clamp(1.35 - foot * 0.40, 0.30, 1.0);
 	vec2 texel = 1.0 / ts;
 	vec2 step_uv = clamp(max(texel * 0.92, (abs(dx) + abs(dy)) * 0.55), texel * 0.75, texel * 2.2);
-	vec4 c = textureGrad(tex, wrap_uv(uv), dx, dy);
 	vec3 nn = textureGrad(tex, wrap_uv(uv + vec2(0.0, step_uv.y)), dx, dy).rgb;
 	vec3 ss = textureGrad(tex, wrap_uv(uv - vec2(0.0, step_uv.y)), dx, dy).rgb;
 	vec3 ee = textureGrad(tex, wrap_uv(uv + vec2(step_uv.x, 0.0)), dx, dy).rgb;
@@ -306,7 +312,7 @@ void light() {
 		float ndl = clamp(dot(NORMAL, LIGHT), 0.0, 1.0);
 		float sun_wrap = mix(0.30, 1.0, pow(ndl, 0.75));
 		DIFFUSE_LIGHT += sun_wrap * 0.52 * ATTENUATION * LIGHT_COLOR / PI;
-	} else {
+	} else if (ATTENUATION > 0.005) {
 		float wrap_ndl = clamp(dot(NORMAL, LIGHT) * 0.72 + 0.28, 0.0, 1.0) * smoothstep(-0.20, 0.02, dot(NORMAL, LIGHT));
 		vec3 l_term = wrap_ndl * ATTENUATION * LIGHT_COLOR / PI;
 		DIFFUSE_LIGHT += l_term;
@@ -322,10 +328,12 @@ void light() {
 #endif
 	}
 #if defined(N64_REFLECTIVE) || defined(N64_REFLECTIVE_BLEND)
-	vec3 h_vec = normalize(LIGHT + VIEW);
-	float shininess = mix(18.0, 56.0, clamp(1.0 - ROUGHNESS, 0.0, 1.0));
-	float spec = pow(max(dot(NORMAL, h_vec), 0.0), shininess);
-	SPECULAR_LIGHT += spec * 0.26 * ATTENUATION * LIGHT_COLOR;
+	if (ATTENUATION > 0.005) {
+		vec3 h_vec = normalize(LIGHT + VIEW);
+		float shininess = mix(18.0, 56.0, clamp(1.0 - ROUGHNESS, 0.0, 1.0));
+		float spec = pow(max(dot(NORMAL, h_vec), 0.0), shininess);
+		SPECULAR_LIGHT += spec * 0.26 * ATTENUATION * LIGHT_COLOR;
+	}
 #endif
 }
 #endif

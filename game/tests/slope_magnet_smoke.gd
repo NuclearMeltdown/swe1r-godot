@@ -18,11 +18,11 @@ func _fresh_pod() -> Pod:
 
 
 func _ready() -> void:
-	# 1. UpdateTurn caller (0x47aca1..0x47acd7): tilt_manual halving skipped on zoff, magnet halves.
+	# 1. UpdateTurn caller (0x47aca1..0x47acd7): tilt_manual halving skipped on zon, magnet halves.
 	var p := _fresh_pod()
 	p.turn_rate_target = 100.0
 	p.tilt_manual = 1.0
-	p.zoff = false
+	p.zon = false
 	p.magnet = false
 	p._turn(1.0 / 60.0)
 	_check(absf(p.turn_rate - 50.0) < 0.001, "tilt_manual=1 must halve turn_rate_target (got %.4f)" % p.turn_rate)
@@ -31,16 +31,16 @@ func _ready() -> void:
 	p = _fresh_pod()
 	p.turn_rate_target = 100.0
 	p.tilt_manual = 1.0
-	p.zoff = true
+	p.zon = true
 	p.magnet = false
 	p._turn(1.0 / 60.0)
-	_check(absf(p.turn_rate - 100.0) < 0.001, "zoff must bypass tilt_manual halving (got %.4f)" % p.turn_rate)
+	_check(absf(p.turn_rate - 100.0) < 0.001, "zon must bypass tilt_manual halving (got %.4f)" % p.turn_rate)
 	p.free()
 
 	p = _fresh_pod()
 	p.turn_rate_target = 100.0
 	p.tilt_manual = 1.0
-	p.zoff = false
+	p.zon = false
 	p.magnet = true
 	p._turn(1.0 / 60.0)
 	_check(absf(p.turn_rate - 25.0) < 0.001, "magnet+tilt_manual must halve twice to 25 (got %.4f)" % p.turn_rate)
@@ -49,10 +49,10 @@ func _ready() -> void:
 	p = _fresh_pod()
 	p.turn_rate_target = 100.0
 	p.tilt_manual = 1.0
-	p.zoff = true
+	p.zon = true
 	p.magnet = true
 	p._turn(1.0 / 60.0)
-	_check(absf(p.turn_rate - 50.0) < 0.001, "zoff+magnet must halve once to 50 (got %.4f)" % p.turn_rate)
+	_check(absf(p.turn_rate - 50.0) < 0.001, "zon+magnet must halve once to 50 (got %.4f)" % p.turn_rate)
 	p.free()
 
 	# 2. ApplySlopeSteeringMagnet (0x479550): speed-tiered slope slide and horizontal-plane tilt.

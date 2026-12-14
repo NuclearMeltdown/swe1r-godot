@@ -53,6 +53,8 @@ var _full_start_dots := PackedVector2Array()
 var _full_centre := Vector2.ZERO
 var _full_scale := 1.0
 var _sun_visibility: Array[float] = []
+var _map_cache_track: Track
+var _map_edge_caches := {}
 
 
 func _is_paused() -> bool:
@@ -413,23 +415,22 @@ func _minimap() -> void:
 	# swrSpline_CollectNearbyPoints 0x480170: every link sampled, at most 170 points.
 	var c0 := Color(0, 1, 0, _mma * r1)
 	var count := 0
-	for n in track.node_count:
-		var d0 := _flat(track.node_pos[n]) - view
-		for i in track.next_count(n):
-			var b := track.next_of(n, i)
-			var d1 := _flat(track.node_pos[b]) - view
-			if (d0.x > rg and d1.x > rg) or (d0.x < -rg and d1.x < -rg) \
-					or (d0.y > rg and d1.y > rg) or (d0.y < -rg and d1.y < -rg):
-				continue
-			var t := 0.0
-			while t < 1.0 and count < 170:
-				var p := track.node_pos[n].bezier_interpolate(track.node_h2[n], track.node_h1[b],
-						track.node_pos[b], t)
-				var d := _flat(p) - view
-				if absf(d.x) < rg and absf(d.y) < rg:
-					_map_dot(d, dir, ".", c0, false)
-					count += 1
-				t += _map_step
+	for edge: Dictionary in _get_map_edges(track):
+		var d0: Vector2 = edge.a - view
+		var d1: Vector2 = edge.b - view
+		if (d0.x > rg and d1.x > rg) or (d0.x < -rg and d1.x < -rg) \
+				or (d0.y > rg and d1.y > rg) or (d0.y < -rg and d1.y < -rg):
+			continue
+		var pts: PackedVector2Array = edge.pts
+		for pt in pts:
+			var d := pt - view
+			if absf(d.x) < rg and absf(d.y) < rg:
+				_map_dot(d, dir, ".", c0, false)
+				count += 1
+				if count >= 170:
+					break
+		if count >= 170:
+			break
 	var start := track.frame_at(0.0)
 	for m in 4:
 		var p := start.origin / Pod.UNIT + start.basis.x.normalized() * ((m - 1.5) * rg * 0.05)
@@ -441,6 +442,28 @@ func _minimap() -> void:
 			_map_dot(_ground(track, e.pod.global_position) - view, dir, glyph, rival, true)
 	_map_dot(_ground(track, pod.global_position) - view, dir, "X",
 			Color(100.0 / 255.0, 1, 100.0 / 255.0, _mma * r2), true)
+
+
+## Cached 2D bezier edge samples for _minimap() keyed by (track, _map_step).
+func _get_map_edges(track: Track) -> Array:
+	if _map_cache_track != track:
+		_map_cache_track = track
+		_map_edge_caches.clear()
+	if not _map_edge_caches.has(_map_step):
+		var edges: Array = []
+		for n in track.node_count:
+			var a := _flat(track.node_pos[n])
+			for i in track.next_count(n):
+				var b := track.next_of(n, i)
+				var pts := PackedVector2Array()
+				var t := 0.0
+				while t < 1.0:
+					pts.append(_flat(track.node_pos[n].bezier_interpolate(track.node_h2[n],
+							track.node_h1[b], track.node_pos[b], t)))
+					t += _map_step
+				edges.append({a = a, b = _flat(track.node_pos[b]), pts = pts})
+		_map_edge_caches[_map_step] = edges
+	return _map_edge_caches[_map_step] as Array
 
 
 ## User-requested sixth HUD mode: entire spline graph, including every alternate link,

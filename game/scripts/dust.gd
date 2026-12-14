@@ -34,6 +34,7 @@ const PAD := [
 const PUFF_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_front, depth_test_disabled, depth_draw_never, blend_mix, shadows_disabled;
+global uniform int n64_fx_quality;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 varying vec3 v_world_pos;
 varying vec3 v_cam_w;
@@ -104,9 +105,9 @@ void fragment() {
 		discard;
 	}
 
-	const int STEPS = 8;
+	int steps = n64_fx_quality <= 0 ? 4 : (n64_fx_quality == 1 ? 6 : 8);
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
-	float du = (u_far - u_near) / float(STEPS);
+	float du = (u_far - u_near) / float(steps);
 	float w_dt = du * ray_len_w;
 	vec3 accum = vec3(0.0);
 	float trans = 1.0;
@@ -115,7 +116,7 @@ void fragment() {
 	float erosion = smoothstep(0.22, 1.0, v_t) * 0.45;
 	int kind = int(v_kind + 0.5);
 
-	for (int i = 0; i < STEPS; i++) {
+	for (int i = 0; i < steps; i++) {
 		if (trans < 0.04) {
 			break;
 		}
@@ -125,7 +126,10 @@ void fragment() {
 		if (r < 1.12) {
 			vec3 pw = v_cam_w + dir_w * u;
 			float n1 = d_noise3(pw * (kind == 3 ? 4.2 : 1.85) + vec3(v_seed, -TIME * 0.35, v_seed * 0.7));
-			float n2 = d_noise3(pw * 3.8 + vec3(3.1, TIME * 0.55, 7.4));
+			float n2 = n1;
+			if (n64_fx_quality > 0 || kind == 3) {
+				n2 = d_noise3(pw * 3.8 + vec3(3.1, TIME * 0.55, 7.4));
+			}
 			float n = n1 * 0.65 + n2 * 0.35;
 			float shape = 1.0 - smoothstep(0.30, 0.92, r - (n - 0.44) * (kind == 2 ? 0.82 : 0.74) + erosion);
 			float top_shade = clamp(0.78 + 0.32 * (pl.y * 2.0) + 0.14 * (n1 - 0.5), 0.52, 1.18);
@@ -165,6 +169,7 @@ void fragment() {
 const SAND_RIBBON_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_front, depth_test_disabled, depth_draw_never, blend_mix, shadows_disabled;
+global uniform int n64_fx_quality;
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest;
 varying vec3 v_world_pos;
 varying vec3 v_cam_w;
@@ -235,9 +240,9 @@ void fragment() {
 		discard;
 	}
 
-	const int STEPS = 6;
+	int steps = n64_fx_quality <= 0 ? 3 : (n64_fx_quality == 1 ? 4 : 6);
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
-	float du = (u_far - u_near) / float(STEPS);
+	float du = (u_far - u_near) / float(steps);
 	float w_dt = du * ray_len_w;
 	vec3 accum = vec3(0.0);
 	float trans = 1.0;
@@ -246,7 +251,7 @@ void fragment() {
 	float head_in = smoothstep(0.0, 0.06, v_t_mid);
 	float tail_out = 1.0 - smoothstep(0.55, 1.0, v_t_mid);
 
-	for (int i = 0; i < STEPS; i++) {
+	for (int i = 0; i < steps; i++) {
 		if (trans < 0.04) {
 			break;
 		}
@@ -259,7 +264,7 @@ void fragment() {
 		if (cap_d < 1.15) {
 			vec3 pw = v_cam_w + dir_w * u;
 			float n1 = r_noise3(pw * 1.35 - vec3(0.0, TIME * 0.35, 0.0));
-			float n2 = r_noise3(pw * 2.9 + vec3(2.1, -TIME * 0.5, 4.7));
+			float n2 = n64_fx_quality > 0 ? r_noise3(pw * 2.9 + vec3(2.1, -TIME * 0.5, 4.7)) : n1;
 			float billow = n1 * 0.62 + n2 * 0.38;
 			float radial = 1.0 - smoothstep(0.26, 0.92, cap_d - (billow - 0.44) * 0.82);
 			float dens = radial * COLOR.a * head_in * tail_out * (0.55 + 0.95 * billow);
@@ -397,8 +402,19 @@ var track: Track
 var pods: Array[Pod] = []
 
 var _state := {}
-var _puffs: Array[Dictionary] = []
-var _puff_cursor := 0
+var _p_pos := PackedVector3Array()
+var _p_vel := PackedVector3Array()
+var _p_age := PackedFloat32Array()
+var _p_dur := PackedFloat32Array()
+var _p_rot := PackedFloat32Array()
+var _p_spin := PackedFloat32Array()
+var _p_s0 := PackedFloat32Array()
+var _p_s1 := PackedFloat32Array()
+var _p_ember := PackedFloat32Array()
+var _p_col := PackedColorArray()
+var _p_kind := PackedByteArray()
+var _puff_count := 0
+var _puff_overwrite := 0
 var _puff_buf := PackedFloat32Array()
 var _mm: MultiMeshInstance3D
 var _ribbons: Array[SandRibbon] = []
@@ -493,10 +509,17 @@ func _ready() -> void:
 func _ensure_multimesh() -> void:
 	if _mm == null:
 		_puff_buf.resize(MAX_PUFFS * MM_STRIDE)
-		_puffs.resize(MAX_PUFFS)
-		for i in MAX_PUFFS:
-			_puffs[i] = {pos = Vector3.ZERO, vel = Vector3.ZERO, age = 999.0, dur = 0.0,
-					rot = 0.0, spin = 0.0, s0 = 0.5, s1 = 1.5, col = Color.WHITE, ember = 0.0, water = false, kind = 0}
+		_p_pos.resize(MAX_PUFFS)
+		_p_vel.resize(MAX_PUFFS)
+		_p_age.resize(MAX_PUFFS)
+		_p_dur.resize(MAX_PUFFS)
+		_p_rot.resize(MAX_PUFFS)
+		_p_spin.resize(MAX_PUFFS)
+		_p_s0.resize(MAX_PUFFS)
+		_p_s1.resize(MAX_PUFFS)
+		_p_ember.resize(MAX_PUFFS)
+		_p_col.resize(MAX_PUFFS)
+		_p_kind.resize(MAX_PUFFS)
 		_mm = MultiMeshInstance3D.new()
 		_mm.name = "DustCloudPool"
 		_mm.top_level = true
@@ -550,17 +573,23 @@ func _process(dt: float) -> void:
 		return
 	_ensure_multimesh()
 	var cam := get_viewport().get_camera_3d()
+	var q := clampi(Controls.graphics_quality, 0, 2)
+	var puff_dist := 65.0 if q == 0 else (100.0 if q == 1 else PUFF_MAX_CAM_DIST)
+	var ribbon_dist := 95.0 if q == 0 else (145.0 if q == 1 else RIBBON_MAX_CAM_DIST)
+	var ai_puff_int := 0.070 if q == 0 else (0.050 if q == 1 else 0.045)
+	var puff_d2 := puff_dist * puff_dist
+	var ribbon_d2 := ribbon_dist * ribbon_dist
 	for pod in pods:
 		if not is_instance_valid(pod):
 			continue
 		var d2 := cam.global_position.distance_squared_to(pod.global_position) if cam != null else 0.0
 		var st: Dictionary = _state.get_or_add(pod, {slots = []})
-		if d2 > RIBBON_MAX_CAM_DIST * RIBBON_MAX_CAM_DIST:
+		if d2 > ribbon_d2:
 			for r: SandRibbon in st.get("ribbons", []):
 				r.has_live = false
 			continue
-		st["near_puffs"] = d2 <= PUFF_MAX_CAM_DIST * PUFF_MAX_CAM_DIST
-		st["puff_interval"] = PUFF_EMIT_INTERVAL if (not pod.ai or d2 <= 75.0 * 75.0) else 0.045
+		st["near_puffs"] = d2 <= puff_d2
+		st["puff_interval"] = PUFF_EMIT_INTERVAL if (not pod.ai or d2 <= 75.0 * 75.0) else ai_puff_int
 		_kick(pod, st, dt)
 	_tick_ribbons(dt)
 	_tick_puffs(dt)
@@ -637,21 +666,29 @@ func _kick(pod: Pod, st: Dictionary, _dt: float) -> void:
 			var tail_local := inv_b * (tail_world - pod_pos)
 			eng_z_sum += tail_local.z
 			eng_n += 1
-		for side_i in pod._model._fire_eng.size():
-			var eng_node: Node3D = pod._model._fire_eng[side_i]
-			if eng_node != null and eng_node.visible:
-				var ebox := PodModel._box(eng_node, pod._model._lean)
-				eng_max_x = maxf(eng_max_x, maxf(absf(ebox.position.x), absf(ebox.end.x)))
-		if eng_max_x > 0.6:
-			pod_half_w = clampf(eng_max_x * 1.04, 1.35, 4.8)
+		if pod._model.dust_bounds_cached:
+			if pod._model.dust_half_w > 0.0:
+				pod_half_w = pod._model.dust_half_w
+		else:
+			for side_i in pod._model._fire_eng.size():
+				var eng_node: Node3D = pod._model._fire_eng[side_i]
+				if eng_node != null and eng_node.visible:
+					var ebox := PodModel._box(eng_node, pod._model._lean)
+					eng_max_x = maxf(eng_max_x, maxf(absf(ebox.position.x), absf(ebox.end.x)))
+			if eng_max_x > 0.6:
+				pod_half_w = clampf(eng_max_x * 1.04, 1.35, 4.8)
 	if eng_n > 0:
 		rear_ref_z = eng_z_sum / float(eng_n)
 	else:
 		rear_ref_z = (absf(off.y) + 1.0) * u
 	var cockpit_z := rear_ref_z + 0.55
-	if pod._model != null and pod._model._cockpit_part != null:
-		var cbox := PodModel._box(pod._model._cockpit_part, pod._model._lean)
-		cockpit_z = maxf(rear_ref_z + 0.25, cbox.get_center().z + cbox.size.z * 0.22)
+	if pod._model != null:
+		if pod._model.dust_bounds_cached:
+			if is_finite(pod._model.dust_cockpit_z):
+				cockpit_z = maxf(rear_ref_z + 0.25, pod._model.dust_cockpit_z)
+		elif pod._model._cockpit_part != null:
+			var cbox := PodModel._box(pod._model._cockpit_part, pod._model._lean)
+			cockpit_z = maxf(rear_ref_z + 0.25, cbox.get_center().z + cbox.size.z * 0.22)
 	var spd_t := clampf((pod.speed_value - 180.0) / 380.0, 0.0, 1.0)
 	var wake_z := lerpf(rear_ref_z + 0.15, cockpit_z, spd_t)
 	var center_p := pod_pos / u + (b.z * wake_z) / u
@@ -710,30 +747,51 @@ func _kick(pod: Pod, st: Dictionary, _dt: float) -> void:
 		Sfx.keep(0x45, 7, k * 0.1 * 0.25, 1.0)
 
 
+func _max_puffs_cap() -> int:
+	var q := clampi(Controls.graphics_quality, 0, 2)
+	return 180 if q == 0 else (360 if q == 1 else MAX_PUFFS)
+
+
+func clear_puffs() -> void:
+	_puff_count = 0
+	_puff_overwrite = 0
+	if _mm != null and _mm.multimesh != null:
+		_mm.multimesh.visible_instance_count = 0
+
+
 func _spawn_puff(pos: Vector3, vel: Vector3, col: Color, ember: float, intensity: float) -> bool:
 	_ensure_multimesh()
-	var target: Dictionary = _puffs[_puff_cursor]
-	_puff_cursor = (_puff_cursor + 1) % MAX_PUFFS
+	var cap := _max_puffs_cap()
+	var idx := 0
+	if _puff_count < cap:
+		idx = _puff_count
+		_puff_count += 1
+	else:
+		idx = _puff_overwrite % cap
+		_puff_overwrite = (idx + 1) % cap
 	var is_ice := ember < -2.5
 	var is_water := ember < -1.5 and not is_ice
 	var is_snow := ember < -0.5 and not is_ice and not is_water
 	var dur := _rng.randf_range(0.32, 0.56) if is_ice else (_rng.randf_range(0.48, 0.88) if is_water else _rng.randf_range(PUFF_MIN_LIFE, PUFF_MAX_LIFE))
-	target.pos = pos
-	target.vel = vel
-	target.age = 0.0
-	target.dur = dur
-	target.rot = _rng.randf_range(0.0, TAU)
-	target.spin = _rng.randf_range(-2.0, 2.0)
+	_p_pos[idx] = pos
+	_p_vel[idx] = vel
+	_p_age[idx] = 0.0
+	_p_dur[idx] = dur
+	_p_rot[idx] = _rng.randf_range(0.0, TAU)
+	_p_spin[idx] = _rng.randf_range(-2.0, 2.0)
+	var s0 := 0.0
+	var s1 := 0.0
 	if is_ice:
-		target.s0 = _rng.randf_range(0.22, 0.36) * lerpf(0.85, 1.15, intensity)
-		target.s1 = float(target.s0) + _rng.randf_range(0.26, 0.48)
+		s0 = _rng.randf_range(0.22, 0.36) * lerpf(0.85, 1.15, intensity)
+		s1 = s0 + _rng.randf_range(0.26, 0.48)
 	else:
-		target.s0 = _rng.randf_range(0.34, 0.56) * lerpf(0.85, 1.15, intensity)
-		target.s1 = float(target.s0) + (_rng.randf_range(0.80, 1.35) if is_water else _rng.randf_range(0.70, 1.25)) * lerpf(0.8, 1.2, intensity)
-	target.col = col
-	target.ember = ember
-	target.water = is_water
-	target.kind = 3 if is_ice else (2 if is_water else (1 if is_snow else (4 if ember > 0.1 else 0)))
+		s0 = _rng.randf_range(0.34, 0.56) * lerpf(0.85, 1.15, intensity)
+		s1 = s0 + (_rng.randf_range(0.80, 1.35) if is_water else _rng.randf_range(0.70, 1.25)) * lerpf(0.8, 1.2, intensity)
+	_p_s0[idx] = s0
+	_p_s1[idx] = s1
+	_p_col[idx] = col
+	_p_ember[idx] = ember
+	_p_kind[idx] = 3 if is_ice else (2 if is_water else (1 if is_snow else (4 if ember > 0.1 else 0)))
 	return true
 
 
@@ -819,34 +877,49 @@ func _tick_puffs(dt: float) -> void:
 	var mm := _mm.multimesh
 	var drag := exp(-2.8 * dt)
 	var shown := 0
-	for p: Dictionary in _puffs:
-		var dur: float = float(p.dur)
-		if dur <= 0.0:
+	var i := 0
+	while i < _puff_count:
+		var dur := _p_dur[i]
+		var age := _p_age[i] + dt
+		if dur <= 0.0 or age >= dur:
+			_puff_count -= 1
+			if i < _puff_count:
+				_p_pos[i] = _p_pos[_puff_count]
+				_p_vel[i] = _p_vel[_puff_count]
+				_p_age[i] = _p_age[_puff_count]
+				_p_dur[i] = _p_dur[_puff_count]
+				_p_rot[i] = _p_rot[_puff_count]
+				_p_spin[i] = _p_spin[_puff_count]
+				_p_s0[i] = _p_s0[_puff_count]
+				_p_s1[i] = _p_s1[_puff_count]
+				_p_ember[i] = _p_ember[_puff_count]
+				_p_col[i] = _p_col[_puff_count]
+				_p_kind[i] = _p_kind[_puff_count]
 			continue
-		var age: float = float(p.age) + dt
-		p.age = age
-		if age >= dur:
-			continue
+		_p_age[i] = age
 		var t := clampf(age / dur, 0.0, 1.0)
-		var pos: Vector3 = (p.pos as Vector3) + (p.vel as Vector3) * dt
-		p.pos = pos
-		var is_ice := int(p.get("kind", 0)) == 3
-		var vert_accel := -5.6 if bool(p.get("water", false)) else (-3.2 if is_ice else 0.42)
-		p.vel = (p.vel as Vector3) * drag + Vector3.UP * (vert_accel * dt)
+		var pos := _p_pos[i] + _p_vel[i] * dt
+		_p_pos[i] = pos
+		var kind := int(_p_kind[i])
+		var is_ice := kind == 3
+		var is_water := kind == 2
+		var vert_accel := -5.6 if is_water else (-3.2 if is_ice else 0.42)
+		_p_vel[i] = _p_vel[i] * drag + Vector3.UP * (vert_accel * dt)
 		var grow := 1.0 - pow(1.0 - t, 2.2)
-		var sz := lerpf(float(p.s0), float(p.s1), grow)
-		var sy := sz * (0.48 if is_ice else (0.72 if bool(p.get("water", false)) else 0.52))
+		var sz := lerpf(_p_s0[i], _p_s1[i], grow)
+		var sy := sz * (0.48 if is_ice else (0.72 if is_water else 0.52))
 		var fade_in := smoothstep(0.0, 0.03, t)
 		var fade_out := 1.0 - smoothstep(0.28, 1.0, t)
-		var col: Color = p.col
+		var col := _p_col[i]
 		var a := clampf(col.a * fade_in * fade_out, 0.0, 1.0)
 		var o := shown * MM_STRIDE
 		_puff_buf[o + 0] = sz;  _puff_buf[o + 1] = 0.0; _puff_buf[o + 2] = 0.0; _puff_buf[o + 3] = pos.x
 		_puff_buf[o + 4] = 0.0; _puff_buf[o + 5] = sy;  _puff_buf[o + 6] = 0.0; _puff_buf[o + 7] = pos.y
 		_puff_buf[o + 8] = 0.0; _puff_buf[o + 9] = 0.0; _puff_buf[o + 10] = sz; _puff_buf[o + 11] = pos.z
 		_puff_buf[o + 12] = col.r; _puff_buf[o + 13] = col.g; _puff_buf[o + 14] = col.b; _puff_buf[o + 15] = a
-		_puff_buf[o + 16] = float(p.rot); _puff_buf[o + 17] = t; _puff_buf[o + 18] = float(p.get("kind", 0)); _puff_buf[o + 19] = maxf(float(p.ember), 0.0) * (1.0 - t)
+		_puff_buf[o + 16] = _p_rot[i]; _puff_buf[o + 17] = t; _puff_buf[o + 18] = float(kind); _puff_buf[o + 19] = maxf(_p_ember[i], 0.0) * (1.0 - t)
 		shown += 1
+		i += 1
 	if shown > 0:
 		mm.buffer = _puff_buf
 	mm.visible_instance_count = shown

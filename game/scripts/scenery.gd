@@ -430,8 +430,9 @@ static func apply_bloom(root: Node) -> void:
 		env.set_glow_level(0, 0.30)
 		env.set_glow_level(1, 0.72)
 		env.set_glow_level(2, 0.42)
-		env.set_glow_level(3, 0.16)
-		env.set_glow_level(4, 0.04)
+		var q_glow := clampi(Controls.graphics_quality, 0, 2)
+		env.set_glow_level(3, 0.0 if q_glow == 0 else 0.16)
+		env.set_glow_level(4, 0.0 if q_glow == 0 else 0.04)
 		env.set_glow_level(5, 0.0)
 		env.set_glow_level(6, 0.0)
 	var he := root.get_node_or_null("HangarEnv") as WorldEnvironment
@@ -480,7 +481,7 @@ static func apply_quality(root: Node) -> void:
 		env.ssil_intensity = 0.50
 		env.ssil_normal_rejection = 1.0
 		env.ssr_enabled = q >= 1
-		env.ssr_max_steps = 32 if q == 1 else 48
+		env.ssr_max_steps = 20 if q == 1 else 40
 		env.ssr_fade_in = 0.15
 		env.ssr_fade_out = 2.0
 		env.ssr_depth_tolerance = 0.35
@@ -492,12 +493,17 @@ static func apply_quality(root: Node) -> void:
 					shmat.set_shader_parameter("ssr_strength", float(shmat.get_meta("base_ssr", 0.8)) * ssr_scale)
 	var sun := root.get_node_or_null("ScenerySun") as DirectionalLight3D
 	if sun:
-		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-		sun.directional_shadow_max_distance = [100.0, 260.0, 420.0][q]
-		sun.directional_shadow_split_1 = 0.045
-		sun.directional_shadow_split_2 = 0.14
-		sun.directional_shadow_split_3 = 0.38
-		sun.directional_shadow_blend_splits = true
+		if q <= 1:
+			sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+			sun.directional_shadow_split_1 = 0.22
+			sun.directional_shadow_blend_splits = false
+		else:
+			sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+			sun.directional_shadow_split_1 = 0.045
+			sun.directional_shadow_split_2 = 0.14
+			sun.directional_shadow_split_3 = 0.38
+			sun.directional_shadow_blend_splits = true
+		sun.directional_shadow_max_distance = [85.0, 220.0, 380.0][q]
 		sun.directional_shadow_fade_start = 0.82
 		sun.shadow_bias = 0.04
 		sun.shadow_normal_bias = 1.35

@@ -42,6 +42,7 @@ const V_QUALITY := 90005
 const V_HD_MODELS := 90006
 const V_HD_UI := 90007
 const V_TEX_FILTER := 90008
+const V_BLOOM := 90009
 # audio page: sliders and boxes -> Controls.audio key (hi-res 10052 stays hidden)
 const A_SLIDERS := {10046: "sfx", 10047: "music", 10048: "gain", 90002: "master"}
 const A_MASTER_LABEL := 90003   # a copy of the effects slider and its label beside the sound-system box
@@ -97,13 +98,15 @@ func _opened(page: int) -> void:
 			var hd_y := -60
 			pc.clone(10043, V_TEX_FILTER, hd_y, 300)
 			hd_y += 30
+			pc.clone(10043, V_BLOOM, hd_y, 300)
+			hd_y += 30
 			if OrigModel.has_hd_models():
 				pc.clone(10043, V_HD_MODELS, hd_y, 300)
 				hd_y += 30
 			if Ui320.has_hd_ui():
 				pc.clone(10043, V_HD_UI, hd_y, 300)
 				hd_y += 30
-			for id: int in [V_RES, V_FPS, V_ASPECT, V_QUALITY, V_TEX_FILTER]:
+			for id: int in [V_RES, V_FPS, V_ASPECT, V_QUALITY, V_TEX_FILTER, V_BLOOM]:
 				pc.spin_ids[id] = true
 				pc.box_off[id] = true
 				pc.dropdown_ids[id] = true
@@ -211,6 +214,7 @@ func _defaults(page: int) -> void:
 			Controls.aspect_mode = 0
 			Controls.graphics_quality = 1
 			Controls.texture_filter = 2
+			Controls.bloom = 100
 			Controls.hd_models = true
 			Controls.hd_ui = true
 			Controls.apply_video()
@@ -292,6 +296,15 @@ func _edit(page: int, id: int, kind: String) -> void:
 						pc.open_popup(id, _tex_filter_names(), Controls.texture_filter)
 						return
 					Controls.texture_filter = pc.popup.sel if kind == "pick" else posmod(Controls.texture_filter + d, Controls.TEX_FILTERS.size())
+				V_BLOOM:
+					var b := Controls.BLOOM_LEVELS
+					if kind == "press":
+						pc.open_popup(id, PackedStringArray(b.map(_bloom_name)), maxi(b.find(Controls.bloom), 0))
+						return
+					var bi := b.find(Controls.bloom)
+					if bi < 0:
+						bi = b.find(100)
+					Controls.bloom = b[pc.popup.sel if kind == "pick" else posmod(bi + d, b.size())]
 				_:
 					return
 			Controls.apply_video()
@@ -416,6 +429,7 @@ func _refresh(page: int) -> void:
 			pc.texts[V_ASPECT] = Ui320.own("ASPECT RATIO  ","SEITENVERHÄLTNIS  ")+Controls.ASPECT_MODES[Controls.aspect_mode]
 			pc.texts[V_QUALITY] = Ui320.own("QUALITY  ","QUALITÄT  ")+_quality_names()[Controls.graphics_quality]
 			pc.texts[V_TEX_FILTER] = Ui320.own("TEXTURE FILTER  ","TEXTURFILTER  ")+_tex_filter_names()[clampi(Controls.texture_filter, 0, 2)]
+			pc.texts[V_BLOOM] = "BLOOM  " + _bloom_name(Controls.bloom)
 			pc.checked[V_FULL] = Controls.fullscreen
 			pc.checked[V_VSYNC] = Controls.vsync
 			pc.checked[V_LENS] = Controls.lensflare
@@ -467,6 +481,10 @@ static func _quality_names() -> PackedStringArray:
 
 static func _tex_filter_names() -> PackedStringArray:
 	return PackedStringArray([Ui320.own("PIXELATED","PIXELIG"),Ui320.own("SMOOTH","WEICH"),Ui320.own("SHARP","SCHARF")])
+
+
+static func _bloom_name(v: int) -> String:
+	return Ui320.own("OFF", "AUS") if v <= 0 else str(v)
 
 
 static func _pad_preset_names() -> PackedStringArray:

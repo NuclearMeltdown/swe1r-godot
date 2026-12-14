@@ -187,6 +187,7 @@ func _ready() -> void:
 	# SetupScreenScene 0x459a94: ambient 80,75,50, light 255,255,200 from straight above
 	OrigModel.set_light(OrigModel.AXES * Vector3(0, 0, -1), Color8(255, 255, 200), Color8(80, 75, 50))
 	var env := WorldEnvironment.new()
+	env.name = "HangarEnv"
 	var e := Environment.new()
 	e.background_mode = Environment.BG_COLOR
 	e.background_color = Color.BLACK
@@ -198,21 +199,6 @@ func _ready() -> void:
 	e.ssao_enabled = Controls.graphics_quality >= 1
 	e.ssao_radius = 1.1
 	e.ssao_intensity = 1.25
-	e.glow_enabled = true
-	e.glow_normalized = false
-	e.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN
-	e.glow_intensity = 0.55
-	e.glow_strength = 0.90
-	e.glow_bloom = 0.0
-	e.glow_hdr_threshold = 1.25
-	e.glow_hdr_scale = 2.0
-	e.set_glow_level(0, 0.30)
-	e.set_glow_level(1, 0.80)
-	e.set_glow_level(2, 0.50)
-	e.set_glow_level(3, 0.20)
-	e.set_glow_level(4, 0.0)
-	e.set_glow_level(5, 0.0)
-	e.set_glow_level(6, 0.0)
 	e.fog_enabled = true
 	e.fog_mode = Environment.FOG_MODE_EXPONENTIAL
 	e.fog_light_color = Color(0.22, 0.16, 0.12)
@@ -220,6 +206,7 @@ func _ready() -> void:
 	_env = e
 	env.environment = e
 	add_child(env)
+	Scenery.apply_bloom(self)
 	_setup_room_lighting()
 	cam = Camera3D.new()
 	cam.fov = ChaseCamera._vfov(45.0)        # SetCameraParameters in SetupScreenScene: 45° horizontal at 4:3

@@ -69,7 +69,9 @@ const FPS_CAPS := [0, 30, 60, 90, 120, 144, 165, 240]
 const ASPECT_MODES := ["AUTO", "4:3", "16:9", "21:9", "16:10"]
 const QUALITY_MODES := ["STEAM DECK", "BALANCED", "HIGH"]
 const TEX_FILTERS := ["PIXELATED", "SMOOTH", "SHARP"]
+const BLOOM_LEVELS := [0, 25, 50, 75, 100, 125, 150]
 const PAD_PRESETS := ["FREE LOOK", "ROLL STICK"]
+const MOUSE_HIDE_DELAY := 3.0
 const DEFAULT_RES := Vector2i(1600, 900)
 const PAD_NAMES := {JOY_BUTTON_A: "A", JOY_BUTTON_B: "B", JOY_BUTTON_X: "X", JOY_BUTTON_Y: "Y",
 		JOY_BUTTON_LEFT_SHOULDER: "LB", JOY_BUTTON_RIGHT_SHOULDER: "RB", JOY_BUTTON_BACK: "BACK",
@@ -93,6 +95,7 @@ var lensflare := true
 var aspect_mode := 0           # AUTO follows the window; fixed modes preserve their ratio with bars
 var graphics_quality := 1
 var texture_filter := 2          # 0 PIXELATED, 1 SMOOTH, 2 SHARP
+var bloom := 100                 # HDR glow intensity % (0..150)
 var rumble := true
 var hd_models := true
 var hd_ui := true
@@ -106,6 +109,8 @@ var _ready_done := false
 var _rumble_pulses: Array[Dictionary] = []
 var _rumble_cont: Dictionary = {}
 var _rumble_active := false
+var _mouse_idle := 0.0
+var _mouse_hidden := false
 
 
 func _ready() -> void:
@@ -152,6 +157,8 @@ func _ready() -> void:
 		if arg.begins_with("--tex-filter="):
 			var tf := TEX_FILTERS.find(arg.trim_prefix("--tex-filter=").to_upper())
 			if tf >= 0: texture_filter = tf
+		if arg.begins_with("--bloom=") and arg.trim_prefix("--bloom=").is_valid_int():
+			bloom = clampi(arg.trim_prefix("--bloom=").to_int(), 0, 150)
 		if arg.begins_with("--fps=") and arg.trim_prefix("--fps=").is_valid_int():
 			fps_cap = clampi(arg.trim_prefix("--fps=").to_int(), 0, 1000)
 		if arg == "--no-vsync": vsync = false
@@ -339,6 +346,7 @@ func apply_video() -> void:
 	var scene := get_tree().current_scene
 	if scene:
 		Scenery.apply_quality(scene)
+		Scenery.apply_bloom(scene)
 	if fullscreen:
 		w.mode = Window.MODE_FULLSCREEN   # borderless, not exclusive
 	elif w.mode != Window.MODE_WINDOWED:
@@ -396,7 +404,7 @@ func apply_hd() -> void:
 func snapshot() -> Dictionary:
 	var d := {resolution = resolution, fullscreen = fullscreen, vsync = vsync, fps_cap = fps_cap,
 			lensflare = lensflare, aspect_mode = aspect_mode,
-			graphics_quality = graphics_quality, texture_filter = texture_filter, rumble = rumble,
+			graphics_quality = graphics_quality, texture_filter = texture_filter, bloom = bloom, rumble = rumble,
 			hd_models = hd_models, hd_ui = hd_ui,
 			audio = audio.duplicate(), language = language, events = {}}
 	for a in KEYS:
@@ -408,7 +416,8 @@ func restore(d: Dictionary) -> void:
 	var video: bool = d.resolution != resolution or d.fullscreen != fullscreen or d.vsync != vsync \
 			or d.fps_cap != fps_cap or int(d.get("aspect_mode", 0)) != aspect_mode \
 			or int(d.get("graphics_quality", 1)) != graphics_quality \
-			or int(d.get("texture_filter", 2)) != texture_filter
+			or int(d.get("texture_filter", 2)) != texture_filter \
+			or int(d.get("bloom", 100)) != bloom
 	resolution = d.resolution
 	fullscreen = d.fullscreen
 	vsync = d.vsync
@@ -417,6 +426,7 @@ func restore(d: Dictionary) -> void:
 	aspect_mode = clampi(int(d.get("aspect_mode", 0)), 0, ASPECT_MODES.size() - 1)
 	graphics_quality = clampi(int(d.get("graphics_quality", 1)), 0, QUALITY_MODES.size() - 1)
 	texture_filter = clampi(int(d.get("texture_filter", 2)), 0, TEX_FILTERS.size() - 1)
+	bloom = clampi(int(d.get("bloom", 100)), 0, 150)
 	rumble = bool(d.get("rumble", true))
 	if not rumble:
 		stop_rumble()
@@ -452,6 +462,7 @@ func save(path := SETTINGS) -> void:
 	c.set_value("video", "aspect_mode", aspect_mode)
 	c.set_value("video", "graphics_quality", graphics_quality)
 	c.set_value("video", "texture_filter", texture_filter)
+	c.set_value("video", "bloom", bloom)
 	c.set_value("video", "hd_models", hd_models)
 	c.set_value("video", "hd_ui", hd_ui)
 	c.set_value("pad", "rumble", rumble)
@@ -480,6 +491,7 @@ func _load(path := SETTINGS) -> void:
 	aspect_mode = clampi(int(c.get_value("video", "aspect_mode", aspect_mode)), 0, ASPECT_MODES.size() - 1)
 	graphics_quality = clampi(int(c.get_value("video", "graphics_quality", graphics_quality)), 0, QUALITY_MODES.size() - 1)
 	texture_filter = clampi(int(c.get_value("video", "texture_filter", texture_filter)), 0, TEX_FILTERS.size() - 1)
+	bloom = clampi(int(c.get_value("video", "bloom", bloom)), 0, 150)
 	rumble = bool(c.get_value("pad", "rumble", rumble))
 	hd_models = bool(c.get_value("video", "hd_models", hd_models))
 	hd_ui = bool(c.get_value("video", "hd_ui", hd_ui))
@@ -516,6 +528,10 @@ static func _pad_code(e: InputEvent) -> int:
 
 ## F12 saves the current frame to user://screenshots, anywhere in the game.
 func _input(event: InputEvent) -> void:
+	if (event is InputEventMouseMotion and (event as InputEventMouseMotion).relative.length_squared() > 1.0) \
+			or event is InputEventMouseButton:
+		_mouse_idle = 0.0
+		_set_mouse_hidden(false)
 	if event.is_action_pressed("screenshot") and not event.is_echo():
 		DirAccess.make_dir_recursive_absolute("user://screenshots")
 		var path := "user://screenshots/%s.png" % Time.get_datetime_string_from_system().replace(":", "-")
@@ -591,7 +607,37 @@ func stop_rumble() -> void:
 	_rumble_active = false
 
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		_mouse_idle = 0.0
+		_set_mouse_hidden(false)
+
+
+func _set_mouse_hidden(hide: bool) -> void:
+	if DisplayServer.get_name() == "headless":
+		_mouse_hidden = false
+		return
+	if _mouse_hidden == hide:
+		return
+	_mouse_hidden = hide
+	Input.mouse_mode = Input.MOUSE_MODE_HIDDEN if hide else Input.MOUSE_MODE_VISIBLE
+
+
+func _update_mouse_autohide(dt: float) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var win := get_window()
+	if win == null or not win.has_focus() or Input.get_mouse_button_mask() != 0:
+		_mouse_idle = 0.0
+		_set_mouse_hidden(false)
+		return
+	_mouse_idle += dt
+	if not _mouse_hidden and _mouse_idle >= MOUSE_HIDE_DELAY:
+		_set_mouse_hidden(true)
+
+
 func _process(dt: float) -> void:
+	_update_mouse_autohide(dt)
 	if not rumble or get_tree().paused:
 		if _rumble_active:
 			stop_rumble()

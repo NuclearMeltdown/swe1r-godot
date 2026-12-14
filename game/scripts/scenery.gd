@@ -353,6 +353,8 @@ static func update_baroonda_atmosphere(root: Node, target_blend: float, dt: floa
 	_baroonda_blend = tb if instant else lerpf(_baroonda_blend, tb, minf(1.0, maxf(dt, 0.0) * 1.4))
 	var prof := _baroonda_blended_profile(_baroonda_number, _baroonda_blend)
 	var we := root.get_node_or_null("SceneryEnv") as WorldEnvironment
+	if we == null:
+		we = root.find_child("SceneryEnv", true, false) as WorldEnvironment
 	if we and we.environment:
 		var env := we.environment
 		if env.sky and env.sky.sky_material is ProceduralSkyMaterial:
@@ -405,12 +407,63 @@ static func _orient_sun(light: DirectionalLight3D, sky_pos: Vector3) -> void:
 	light.basis = Basis.looking_at(-dir, up)
 
 
+## Updates glow/bloom intensity from Controls.bloom on race (SceneryEnv) and hangar (HangarEnv) scenes.
+static func apply_bloom(root: Node) -> void:
+	if root == null:
+		return
+	var scale := clampf(float(Controls.bloom) / 100.0, 0.0, 2.0)
+	var enabled := scale > 0.001
+	var we := root.get_node_or_null("SceneryEnv") as WorldEnvironment
+	if we == null:
+		we = root.find_child("SceneryEnv", true, false) as WorldEnvironment
+	if we and we.environment:
+		var env := we.environment
+		env.glow_enabled = enabled
+		env.glow_normalized = false
+		env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN
+		env.glow_intensity = 0.44 * scale
+		env.glow_strength = 0.85
+		env.glow_bloom = 0.0
+		env.glow_hdr_threshold = 1.45
+		env.glow_hdr_scale = 2.0
+		env.glow_hdr_luminance_cap = 8.0
+		env.set_glow_level(0, 0.30)
+		env.set_glow_level(1, 0.72)
+		env.set_glow_level(2, 0.42)
+		env.set_glow_level(3, 0.16)
+		env.set_glow_level(4, 0.04)
+		env.set_glow_level(5, 0.0)
+		env.set_glow_level(6, 0.0)
+	var he := root.get_node_or_null("HangarEnv") as WorldEnvironment
+	if he == null:
+		he = root.find_child("HangarEnv", true, false) as WorldEnvironment
+	if he and he.environment:
+		var env := he.environment
+		env.glow_enabled = enabled
+		env.glow_normalized = false
+		env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN
+		env.glow_intensity = 0.36 * scale
+		env.glow_strength = 0.85
+		env.glow_bloom = 0.0
+		env.glow_hdr_threshold = 1.35
+		env.glow_hdr_scale = 2.0
+		env.set_glow_level(0, 0.25)
+		env.set_glow_level(1, 0.65)
+		env.set_glow_level(2, 0.35)
+		env.set_glow_level(3, 0.12)
+		env.set_glow_level(4, 0.0)
+		env.set_glow_level(5, 0.0)
+		env.set_glow_level(6, 0.0)
+
+
 ## Updates shadow range, SSAO and SSIL on an existing scene when graphics_quality changes.
 static func apply_quality(root: Node) -> void:
 	if root == null:
 		return
 	var q := clampi(Controls.graphics_quality, 0, 2)
 	var we := root.get_node_or_null("SceneryEnv") as WorldEnvironment
+	if we == null:
+		we = root.find_child("SceneryEnv", true, false) as WorldEnvironment
 	if we and we.environment:
 		var env := we.environment
 		env.sdfgi_enabled = false
@@ -449,6 +502,7 @@ static func apply_quality(root: Node) -> void:
 		sun.shadow_bias = 0.04
 		sun.shadow_normal_bias = 1.35
 		sun.shadow_blur = [1.0, 1.4, 1.7][q]
+	apply_bloom(root)
 
 
 ## planet: hangar.json planet of the track (0 Tatooine: two suns, glaring outside, tunnels stay dark).

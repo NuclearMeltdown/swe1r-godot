@@ -24,10 +24,8 @@ static var SWEEP_B := [Vector3(0.861, 5.36, -0.44), Vector3(1.632, 6.58, 0.02), 
 		Vector3(1.995, 10.1, 0.4), Vector3(0.933, 7.38, -1.0)]   # secret pods 23/24: +0x0c/+0x3c patched
 const SWEEP_END := 8.0
 const NEAR_PLANE := 0.2
-const HELMET_ROLL_MAX_DEG := 8.5             # Helmet-Cam: horizon-stabilized bank ceiling, deg
-const HELMET_PITCH_RATE := 9.0
-const HELMET_ROLL_RATE := 9.0
-const HELMET_POS_RATE := 12.0
+const HELMET_NECK_MAX_DEG := 7.5             # Helmet-Cam: max head horizon counter-tilt vs cockpit, deg
+const HELMET_ROLL_RATE := 18.0
 const FREE_RANGE := Vector2(PI, 0.6)        # free look limits: yaw, pitch (rad; pitch only by mouse)
 const MOUSE_TURN := Vector2(0.006, -0.006)  # free look: rad per mouse pixel (up = look up)
 const SPECTATOR_MODES := [Mode.NEAR, Mode.NEAR, Mode.NEAR, Mode.NEAR, Mode.FIRST, Mode.FIRST_WIDE, Mode.FIRST]   # 0x4c3ef0
@@ -37,9 +35,8 @@ var mode := Mode.NEAR
 var _rot := Quaternion.IDENTITY
 var _cockpit_active := false
 var _cockpit_snapped := false
-var _cockpit_off := Vector3.ZERO
-var _cockpit_pitch := 0.0
 var _cockpit_roll := 0.0                     # Helmet-Cam, horizon-stabilized roll (rad)
+var _cockpit_roll_prev := 0.0
 var _trail := 0.0                          # cman+0x148, smoothed
 var _height := 0.0                         # cman+0x14c
 var _held := false                         # the 'Deth' camera ran last frame
@@ -50,6 +47,7 @@ var _looking := false                      # looking back last frame (flags0 0x1
 var _chase_pos := Vector3.ZERO             # the chase pose while looking back (cman+0x224…)
 var _mouse := Vector2.ZERO                 # free look from the mouse: yaw, pitch (rad)
 var _free_ang := Vector2.ZERO              # smoothed free-look yaw, pitch (rad)
+var _free_ang_prev := Vector2.ZERO
 var _stick_active := false                 # deadzone hysteresis for right stick free look
 var _freeing := false                      # free look turned the view last frame
 var sweep_t := -1.0                        # cman+0x70 while the pre-race sweep runs, else −1
@@ -75,10 +73,11 @@ static func quake(amp: float, speed: float) -> void:
 
 
 func _ready() -> void:
+	process_physics_priority = 10
 	mode = chosen
 	_quake = Vector2.ZERO
 	_shake_gen = _quake_gen
-	near = NEAR_PLANE * (0.25 if mode == Mode.COCKPIT else 1.0)
+	near = NEAR_PLANE * (0.05 if mode == Mode.COCKPIT else 1.0)
 	far = 30000.0                          # the whole track and its backdrop
 	fov = _vfov(100.0)
 
@@ -91,7 +90,7 @@ static func _vfov(h: float) -> float:
 func next_mode() -> void:
 	mode = ORDER[(ORDER.find(mode) + 1) % ORDER.size()]
 	chosen = mode
-	near = NEAR_PLANE * (0.25 if mode == Mode.COCKPIT else 1.0)
+	near = NEAR_PLANE * (0.05 if mode == Mode.COCKPIT else 1.0)
 	snap()
 
 
@@ -99,6 +98,7 @@ func snap() -> void:
 	_rot = target.global_basis.get_rotation_quaternion()
 	_trail = 0.0
 	_free_ang = Vector2.ZERO
+	_free_ang_prev = Vector2.ZERO
 	_stick_active = false
 	_cockpit_snapped = true
 	_update(1.0 / Pod.FRAME_RATE)
@@ -113,6 +113,10 @@ func _set_cockpit_active(on: bool) -> void:
 	if _cockpit_active == on:
 		return
 	_cockpit_active = on
+	near = NEAR_PLANE * (0.05 if on else 1.0)
+	physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF if on else Node.PHYSICS_INTERPOLATION_MODE_INHERIT
+	if not on and is_inside_tree():
+		reset_physics_interpolation()
 	if is_instance_valid(target):
 		target.set_cockpit_view(on)
 
@@ -256,6 +260,7 @@ func _look_back() -> void:
 ## button is held; letting go glides smoothly back forward. The chase cameras orbit the pod,
 ## the others turn in place. When dt < 0 (direct test call), responds synchronously.
 func _free_look(chase_orbit: bool = (mode == Mode.NEAR or mode == Mode.FAR), dt: float = -1.0) -> bool:
+	_free_ang_prev = _free_ang
 	var rmb := Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
 	if not rmb:
 		_mouse = Vector2.ZERO
@@ -462,9 +467,8 @@ func _first_person_mode(cam_mode: Mode) -> void:
 	global_transform = Transform3D(b, p)
 
 
-## Helmet-Cam cockpit view: softly damped eye suspension anchored inside the cockpit,
-## pod-locked instantaneous heading with smooth pitch filtering (eliminates cockpit lag &
-## ±50° spring pitch whip), and horizon-stabilized roll capped cleanly below ±9°.
+## Helmet-Cam cockpit view: eye anchored 1:1 to the animated helmet node (zero relative
+## position/pitch drift), helmet-locked heading, and horizon-stabilized roll capped below ±9°.
 func _cockpit(dt: float) -> void:
 	fov = _vfov(100.0)
 	var e := target.cockpit_eye()
@@ -475,33 +479,58 @@ func _cockpit(dt: float) -> void:
 	var first := not _cockpit_active or _cockpit_snapped
 	_set_cockpit_active(true)
 	_cockpit_snapped = false
-	var pod_b := target.global_basis.orthonormalized()
-	var rest_world := target.cockpit_rest_eye_world()
-	var tgt_off := Vector3.ZERO
-	if not target.exploding:
-		var exc := pod_b.inverse() * (e.global_position - rest_world)
-		tgt_off = (exc * 0.35).limit_length(0.24)
-	var pod_fwd := -pod_b.z.normalized()
+	var t := e.global_transform.orthonormalized()
+	var cam_pos := t.origin
+	var fwd := -t.basis.z.normalized()
 	var ref_up := target.up.normalized() if (target.zon or target.magnet) else Vector3.UP
-	var horiz := Vector3(pod_fwd.x, 0.0, pod_fwd.z)
-	var use_3d := target.zon or horiz.length_squared() < 1e-4 or absf(pod_fwd.y) > 0.94
-	var target_pitch := asin(clampf(pod_fwd.y, -0.95, 0.95))
-	var r_deg := rad_to_deg(asin(clampf(pod_b.x.dot(ref_up), -1.0, 1.0)))
-	var tgt_roll := deg_to_rad(HELMET_ROLL_MAX_DEG * tanh(r_deg / 38.0))
+	var r_deg := rad_to_deg(asin(clampf(t.basis.x.dot(ref_up), -1.0, 1.0)))
+	var neck_deg := clampf(r_deg * 0.45, -HELMET_NECK_MAX_DEG, HELMET_NECK_MAX_DEG)
+	var tgt_roll := deg_to_rad(r_deg - neck_deg)
 	if first or dt <= 0.0:
-		_cockpit_off = tgt_off
-		_cockpit_pitch = target_pitch
+		_cockpit_roll_prev = tgt_roll
 		_cockpit_roll = tgt_roll
 	else:
-		_cockpit_off = _cockpit_off.lerp(tgt_off, 1.0 - exp(-HELMET_POS_RATE * dt))
-		_cockpit_pitch = lerpf(_cockpit_pitch, target_pitch, 1.0 - exp(-HELMET_PITCH_RATE * dt))
+		_cockpit_roll_prev = _cockpit_roll
 		_cockpit_roll = lerpf(_cockpit_roll, tgt_roll, 1.0 - exp(-HELMET_ROLL_RATE * dt))
-	var cam_pos := rest_world + pod_b * _cockpit_off
-	var fwd := pod_fwd if use_3d else (horiz.normalized() * cos(_cockpit_pitch) + Vector3.UP * sin(_cockpit_pitch)).normalized()
+		var max_dev := deg_to_rad(HELMET_NECK_MAX_DEG + 1.5)
+		var r_rad := deg_to_rad(r_deg)
+		_cockpit_roll = clampf(_cockpit_roll, r_rad - max_dev, r_rad + max_dev)
 	if absf(fwd.dot(ref_up)) > 0.99:
-		global_transform = Transform3D(pod_b, cam_pos)
+		global_transform = Transform3D(t.basis, cam_pos)
 		return
 	global_transform = Transform3D(Basis.looking_at(fwd, ref_up.rotated(fwd, -_cockpit_roll)), cam_pos)
+
+
+func _process(_dt: float) -> void:
+	if not _cockpit_active or mode != Mode.COCKPIT or target == null or not is_instance_valid(target):
+		return
+	if sweep_t >= 0.0 or target.dead or target.finished or demo_mode:
+		return
+	if not get_tree().physics_interpolation or get_tree().paused:
+		return
+	var e := target.cockpit_eye()
+	if e == null or not e.is_inside_tree():
+		return
+	var f := Engine.get_physics_interpolation_fraction()
+	var e_xf := e.get_global_transform_interpolated().orthonormalized()
+	var pod_xf := target.get_global_transform_interpolated().orthonormalized()
+	var cam_pos := e_xf.origin
+	var fwd := -e_xf.basis.z.normalized()
+	var ref_up := target.up.normalized() if (target.zon or target.magnet) else Vector3.UP
+	var roll := lerpf(_cockpit_roll_prev, _cockpit_roll, f)
+	var b := e_xf.basis if absf(fwd.dot(ref_up)) > 0.99 else Basis.looking_at(fwd, ref_up.rotated(fwd, -roll))
+	if _looking:
+		b = Basis(-b.x, b.y, -b.z)
+	if _freeing:
+		var fx := lerp_angle(_free_ang_prev.x, _free_ang.x, f)
+		var fy := lerpf(_free_ang_prev.y, _free_ang.y, f)
+		b = b * Basis(Vector3.UP, -fx) * Basis(Vector3.RIGHT, fy)
+	if _shake_amp > 0.0:
+		var up_s := _shake_off * Pod.UNIT
+		cam_pos.y += up_s * 0.5
+		var d := maxf(cam_pos.distance_to(pod_xf.origin), 1.0)
+		b = Basis(b.x, atan2(up_s * 0.5, d)) * b
+	global_transform = Transform3D(b, cam_pos)
 
 
 ## swrObjcMan_UpdateSplineGuideMarker (0x4535c0): floating green 3D arrow (model 71) rushing

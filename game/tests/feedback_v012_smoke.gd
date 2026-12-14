@@ -202,6 +202,18 @@ func _ready() -> void:
 					"Controls.apply_video must push n64_tex_filter=%d (got %s)" % [mode_idx, str(rs_val)])
 	check(FileAccess.get_file_as_string("res://shaders/n64_combiner.gdshaderinc").contains("sample_n64_tex"),
 			"n64_combiner.gdshaderinc must implement sample_n64_tex 3-mode filter")
+	var ui_sh := FileAccess.get_file_as_string("res://shaders/ui_upscale.gdshader")
+	check(ui_sh.contains("n64_tex_filter") and ui_sh.contains("texelFetch"),
+			"ui_upscale.gdshader must apply n64_tex_filter (PIXELATED/SMOOTH/SHARP) to HUD/UI sprites")
+	check(Controls.BLOOM_LEVELS.has(0) and Controls.BLOOM_LEVELS.has(100) and Controls.bloom == 100,
+			"Controls.bloom must default to 100 and expose adjustable BLOOM_LEVELS")
+	check(Controls.MOUSE_HIDE_DELAY > 0.0, "Controls.MOUSE_HIDE_DELAY must be > 0")
+	Controls._mouse_idle = 10.0
+	var me := InputEventMouseMotion.new()
+	me.relative = Vector2(12.0, 0.0)
+	Controls._input(me)
+	check(Controls._mouse_idle == 0.0 and not Controls._mouse_hidden,
+			"Mouse motion must reset _mouse_idle timer and keep cursor visible")
 
 	# 5. Right-stick Roll axis binding + Free-Look / Shoulder Look handoff + AI start grace.
 	Controls.default_bindings(true)
@@ -231,6 +243,10 @@ func _ready() -> void:
 	var pc_test := PcUi.new()
 	add_child(pc_test)
 	var sp_test := SettingsPages.new(pc_test)
+	pc_test.push_page(SettingsPages.P_VIDEO)
+	check(pc_test.dropdown_ids.has(SettingsPages.V_BLOOM) and pc_test.dropdown_ids.has(SettingsPages.V_TEX_FILTER),
+			"P_VIDEO must expose V_BLOOM and V_TEX_FILTER dropdowns")
+	pc_test.pop_page()
 	pc_test.push_page(SettingsPages.P_PAD)
 	check(pc_test.on_ids.has(SettingsPages.PAD_PRESET) and pc_test.custom_draw.is_valid(),
 			"P_PAD must expose PAD_PRESET dropdown and custom controller outline map drawer")
@@ -238,10 +254,23 @@ func _ready() -> void:
 	pc_test.free()
 	sp_test.free()
 
-	# 6 & 7. Calmer Scenery Auto-Exposure, zero pod headlights, and zero artificial Aquilaris tunnel lights.
+	# 6 & 7. Calmer Scenery Auto-Exposure, adjustable bloom, zero pod headlights, and zero artificial Aquilaris tunnel lights.
 	var sc := Node3D.new()
 	add_child(sc)
 	Scenery.build(sc, false, 0, 0)
+	var we_bloom := sc.get_node_or_null("SceneryEnv") as WorldEnvironment
+	check(we_bloom != null and we_bloom.environment != null and is_equal_approx(we_bloom.environment.glow_intensity, 0.44),
+			"Default bloom=100% must set calmer SceneryEnv glow_intensity=0.44")
+	Controls.bloom = 0
+	Scenery.apply_bloom(sc)
+	check(we_bloom != null and not we_bloom.environment.glow_enabled,
+			"bloom=0 must disable glow cleanly")
+	Controls.bloom = 50
+	Scenery.apply_bloom(sc)
+	check(we_bloom != null and we_bloom.environment.glow_enabled and is_equal_approx(we_bloom.environment.glow_intensity, 0.22),
+			"bloom=50% must scale glow_intensity to 0.22")
+	Controls.bloom = 100
+	Scenery.apply_bloom(sc)
 	var tr := Track.new()
 	tr.planet = 0
 	tr.planet_track = 1

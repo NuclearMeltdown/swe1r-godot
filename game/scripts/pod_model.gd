@@ -24,7 +24,8 @@ const COCKPIT_Y := [-4.44, -11.5, -7.0, -5.52, -6.0, -4.54, -4.46, -4.22, -6.8, 
 ## (oriented to Anakin's cockpit front height) are cleanly split and hidden in ego view.
 const EYE_HEAD := 0.15
 const EYE_STRIP := 0.15
-const EGO_CLIP_SLOPE := -0.075
+const EGO_CLIP_SLOPE := -0.175
+const EGO_CLIP_SLOPE_CANOPY := -0.30
 ## PoddAnimateEngines 0x470d88 / 0x4717bf check the pilot index for 14: that pod is one piece,
 ## cockpit and engines take the pod matrix unlagged, no binder, cables hidden.
 const ONE_PIECE := 14
@@ -274,13 +275,13 @@ void fragment() {
 
 			vec3 sheath_col = outer_col.rgb * (0.65 + 0.45 * jet_flow);
 			vec3 core_bright = core_col.rgb * (1.28 + 1.05 * shock_diamond);
-			vec3 plume_col = mix(sheath_col, core_bright, diamond_core) * (1.0 + emission * 1.42 + shock_diamond * 1.15);
+			vec3 plume_col = mix(sheath_col, core_bright, diamond_core) * (1.12 + emission * 1.48 + shock_diamond * 1.18);
 			vec3 throat_col = mix(outer_col.rgb * 1.35, core_col.rgb * 1.75, clamp(throat_core * 1.15, 0.0, 1.0)) * (1.35 + emission * 1.10);
 			float tw = clamp(throat_dens / max(plume_dens + throat_dens, 1e-4), 0.0, 1.0);
 			vec3 col = mix(plume_col, throat_col, tw);
 
-			float sig_plume = plume_dens * dt * mix(16.5, 13.5, flk) * mix(1.0, 1.38, is_box);
-			float sig_throat = throat_dens * dt * 22.0 * mix(1.0, 1.25, is_box);
+			float sig_plume = plume_dens * dt * mix(10.0, 8.2, flk) * mix(1.0, 1.30, is_box);
+			float sig_throat = throat_dens * dt * 16.5 * mix(1.0, 1.20, is_box);
 			float step_sig = sig_plume + sig_throat;
 			float step_a = 1.0 - exp(-step_sig);
 			accum += trans * col * step_a;
@@ -288,7 +289,7 @@ void fragment() {
 		}
 	}
 
-	float a = clamp((1.0 - trans) * dist_fade, 0.0, 0.96);
+	float a = clamp((1.0 - trans) * dist_fade * 0.82, 0.0, 0.76);
 	if (a < 0.004) {
 		discard;
 	}
@@ -4044,7 +4045,8 @@ func _add_eye(cockpit: Node3D, puppet: int) -> void:
 	else:
 		rest_eye_local = Vector3(head.x, head.y + EYE_HEAD * Pod.UNIT, head.z)
 	eye.transform = _parent_xf[2].affine_inverse() * Transform3D(Basis.IDENTITY, rest_eye_local)
-	_prepare_cockpit_ego_clip(cockpit, skin, skin_ids, rest_eye_local)
+	var enclosed: bool = not underslung and float(tops[0]) > -INF and float(tops[1]) > head.y + 0.5 * Pod.UNIT
+	_prepare_cockpit_ego_clip(cockpit, skin, skin_ids, rest_eye_local, EGO_CLIP_SLOPE_CANOPY if enclosed else EGO_CLIP_SLOPE)
 
 
 static func _has_ancestor_named(node: Node, stop_at: Node, target_name: String) -> bool:
@@ -4117,7 +4119,7 @@ static func _commit_buf_surface(mesh: ArrayMesh, buf: Dictionary, mat: Material)
 		mesh.surface_set_material(mesh.get_surface_count() - 1, mat)
 
 
-func _prepare_cockpit_ego_clip(cockpit: Node3D, skin: Array, skin_ids: Dictionary, eye_lean: Vector3) -> void:
+func _prepare_cockpit_ego_clip(cockpit: Node3D, skin: Array, skin_ids: Dictionary, eye_lean: Vector3, clip_slope := EGO_CLIP_SLOPE) -> void:
 	_ego_hidden_meshes.clear()
 	var min_clr := -0.04 * Pod.UNIT
 	var all: Array[Node] = cockpit.find_children("*", "MeshInstance3D", true, false)
@@ -4158,7 +4160,7 @@ func _prepare_cockpit_ego_clip(cockpit: Node3D, skin: Array, skin_ids: Dictionar
 			for vi in pts.size():
 				var p := xf * pts[vi]
 				var dxz := Vector2(p.x - eye_lean.x, p.z - eye_lean.z).length()
-				var y_lim := eye_lean.y + minf(min_clr, EGO_CLIP_SLOPE * dxz)
+				var y_lim := eye_lean.y + minf(min_clr, clip_slope * dxz)
 				var d := p.y - y_lim
 				dists[vi] = d
 				if d > 1e-4:
@@ -4792,7 +4794,8 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	while _lag.size() > lag_frames:
 		_lag.pop_front()
 	var b := _lag[0]
-	var mix := Basis(b.x + cur.x * 0.2, b.y + cur.y * 0.2, b.z + cur.z * 0.2).orthonormalized()
+	var mix := Basis(b.x * 0.25 + cur.x * 0.75, b.y * 0.25 + cur.y * 0.75, b.z * 0.25 + cur.z * 0.75).orthonormalized() \
+			if _ego_hidden_active else Basis(b.x + cur.x * 0.2, b.y + cur.y * 0.2, b.z + cur.z * 0.2).orthonormalized()
 	var r := cur.inverse() * mix
 	_d[2] = Transform3D(r, _pivots[2] - r * _pivots[2]) * _d[2]
 	var rel := cur * _pivots[2]
@@ -4815,7 +4818,11 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	var off := cur.inverse() * (_spring_pos - cur * _pivots[2])
 	_d[2].origin += off.limit_length(_slack * Pod.UNIT)
 	var p := clampf(-2.0 * (_spring_vel / Pod.UNIT).dot(Vector3.DOWN), -50.0, 50.0)
+	if _ego_hidden_active:
+		p = clampf(p * 0.15, -4.5, 4.5)
 	_turn(2, Vector3.RIGHT, p)
+	if _ego_hidden_active:
+		_turn(2, Vector3.BACK, (_tilt_target + _tilt_rest) * 0.75)
 	# 0x47143c: the slower the pod, the further the cockpit sinks toward the ground under the
 	# pod's centre (shadow point 0, pod+0x12c8; −100000 without ground): t = 1 − speed·0.005,
 	# 0.5·clamp(Δz·t², ±12) units, kept in pod+0x19b4 for the camera height.

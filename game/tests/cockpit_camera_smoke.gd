@@ -47,7 +47,7 @@ func _ready() -> void:
 	if not failed:
 		# Verify eye sits on pilot head (not pushed onto front nose), cockpit clipping hides protruding
 		# canopies in COCKPIT mode, and Helmet-Cam stabilizes steep bank/cockpit pitch spikes.
-		for pid in [0, 1, 12, 13, 16, 22]:
+		for pid in [0, 1, 2, 12, 13, 16, 22]:
 			var tp := Pod.new()
 			tp.pilot = pid
 			tp.stats = PodStats.by_id(pid)
@@ -92,20 +92,54 @@ func _ready() -> void:
 			tc._update(1.0 / 60.0)
 			for em: MeshInstance3D in tp._model._ego_hidden_meshes:
 				check(em.visible, "Pilot %d upper cockpit must restore outside Mode.COCKPIT" % pid)
-			# Helmet-Cam roll cap & pitch stability vs steep bank & cockpit spring whip.
+			# Helmet-Cam roll cap & pitch stability vs real spring bounce, pitch whip & steep bank.
 			tc.mode = ChaseCamera.Mode.COCKPIT
 			tc._update(1.0 / 60.0)
-			tp.rotation_degrees.z = -60.0
-			if tp._model._turners.size() > 2:
-				tp._model._turners[2].rotation_degrees.x = 40.0
+			tp.rotation_degrees.z = 0.0
+			tp.turn_rate = -tp.stats.max_turn_rate * 0.9 if tp.stats else -60.0
+			tp.speed_value = 320.0
+			tp.ground_dist = tp.stats.hover_height if tp.stats else 4.0
+			tp._model.animate(tp, 1.0 / 30.0)
+			tp._model._spring_vel = Vector3(1.5, 4.0, 1.0)
+			var max_pitch_deg := 0.0
 			for _k in 30:
+				tp._model.animate(tp, 1.0 / 30.0)
 				tc._update(1.0 / 30.0)
+				max_pitch_deg = maxf(max_pitch_deg, absf(rad_to_deg(asin(clampf((-tc.global_basis.z).y, -1.0, 1.0)))))
+			var head_eye := tp.cockpit_eye()
+			check(head_eye != null and tc.global_position.distance_to(head_eye.global_position) < 0.001,
+					"Pilot %d Helmet-Cam must stay glued 1:1 to helmet eye during bounce/bank (d=%.4f)" % [pid, tc.global_position.distance_to(head_eye.global_position)])
+			check(head_eye != null and (-tc.global_basis.z).dot(-head_eye.global_basis.z.normalized()) > 0.999,
+					"Pilot %d Helmet-Cam heading must stay locked 1:1 to helmet eye forward" % pid)
+			check(tc.near <= 0.02, "Cockpit near plane must clear hull rims cleanly (got %.3f)" % tc.near)
 			var cam_roll_deg := absf(rad_to_deg(asin(clampf(tc.global_basis.x.y, -1.0, 1.0))))
 			var cam_pitch_deg := absf(rad_to_deg(asin(clampf((-tc.global_basis.z).y, -1.0, 1.0))))
-			check(cam_roll_deg <= ChaseCamera.HELMET_ROLL_MAX_DEG + 0.5,
-					"Helmet-Cam roll must stay horizon-stabilized <= %.1f° under 60° bank (got %.2f°)" % [ChaseCamera.HELMET_ROLL_MAX_DEG, cam_roll_deg])
-			check(cam_pitch_deg < 4.0,
-					"Helmet-Cam heading must ignore 40° cockpit spring pitch whip (got %.2f°)" % cam_pitch_deg)
+			check(cam_roll_deg <= 12.5,
+					"Helmet-Cam roll must stay calm <= 12.5° under turn bank (got %.2f°)" % cam_roll_deg)
+			if head_eye != null:
+				var fwd_w := (-tc.global_basis.z).normalized()
+				var cam_u := (tc.global_basis.y - fwd_w * tc.global_basis.y.dot(fwd_w)).normalized()
+				var eye_u := (head_eye.global_basis.y - fwd_w * head_eye.global_basis.y.dot(fwd_w)).normalized()
+				var rel_roll_deg := rad_to_deg(acos(clampf(cam_u.dot(eye_u), -1.0, 1.0)))
+				check(rel_roll_deg <= ChaseCamera.HELMET_NECK_MAX_DEG + 2.0,
+						"Pilot %d Helmet-Cam relative neck roll must stay <= %.1f° (got %.2f°)" % [pid, ChaseCamera.HELMET_NECK_MAX_DEG + 2.0, rel_roll_deg])
+			check(max_pitch_deg <= 5.5 and cam_pitch_deg < 4.0,
+					"Helmet-Cam heading must stay calm without 40° cockpit spring pitch whip (max=%.2f°, end=%.2f°)" % [max_pitch_deg, cam_pitch_deg])
+			if pid in [0, 1, 2, 12] and tp._model._turners.size() > 2:
+				var cam_inv := tc.global_transform.affine_inverse()
+				var tan_half := tan(deg_to_rad(tc.fov * 0.5))
+				var max_ndc_y := -INF
+				for cn: Node in tp._model._turners[2].find_children("*", "MeshInstance3D", true, false):
+					var cmi := cn as MeshInstance3D
+					if cmi and cmi.mesh and cmi.visible and cmi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+						var cxf := cam_inv * cmi.global_transform
+						for si in cmi.mesh.get_surface_count():
+							for cv: Vector3 in cmi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]:
+								var cp := cxf * cv
+								if cp.z < -0.05:
+									max_ndc_y = maxf(max_ndc_y, cp.y / (-cp.z * tan_half))
+				check(max_ndc_y <= 0.0,
+						"Pilot %d cockpit must stay strictly below screen center during bank/bounce (max_ndc_y=%.3f)" % [pid, max_ndc_y])
 			tc.free()
 			tp.free()
 

@@ -29,6 +29,7 @@ engine/
 tools/venv/
 tools/downloads/
 game/addons/webrtc_native/lib/
+.update-staging/
 # Godot, Python, Node & build caches
 game/.godot/
 patcher/.godot/
@@ -101,7 +102,7 @@ def _copy_file(src: Path, dst: Path) -> None:
 def collect_public_files() -> list[Path]:
     files: list[Path] = []
     root_files = (
-        ["LICENSE", "README.md", "SWE1R-Godot", "docs/steam-deck.md"]
+        ["LICENSE", "README.md", "VERSION", "SWE1R-Godot", "docs/steam-deck.md"]
         + list(pr.PATCHER_FILES)
         + list(pr.SERVER_FILES)
     )
@@ -109,7 +110,7 @@ def collect_public_files() -> list[Path]:
         files.append(pr.require_file(rel))
 
     files.append(pr.require_file("game/project.godot"))
-    for sub in ["game/scenes", "game/scripts", "game/shaders", "game/tests"]:
+    for sub in ["game/scenes", "game/scripts", "game/shaders", "game/locales", "game/tests"]:
         base = ROOT / sub
         for path in sorted(base.rglob("*")):
             if not path.is_file():

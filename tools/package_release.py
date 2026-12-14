@@ -19,11 +19,14 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "swe1r-godot"
+VERSION_FILE = ROOT / "VERSION"
+DEFAULT_VERSION = ("v" + VERSION_FILE.read_text(encoding="utf-8").strip()) if VERSION_FILE.is_file() else "v0.2.2"
 
 COMMON_ROOT_FILES = [
     ".gitignore",
     "LICENSE",
     "README.md",
+    "VERSION",
 ]
 
 WIN_ROOT_FILES = [
@@ -50,6 +53,8 @@ PATCHER_FILES = [
     "patcher/main.tscn",
     "patcher/main.gd",
     "patcher/main.gd.uid",
+    "patcher/icon.png",
+    "patcher/icon.ico",
 ]
 
 SERVER_FILES = [
@@ -72,7 +77,8 @@ TOOLS_ALLOW = [
     "launcher/swe1r_launcher_win.c",
     "launcher/swe1r_launcher_win.rc",
     "assets/godot_badge.png",
-    "assets/godot_launcher.ico",
+    "assets/patcher_icon.png",
+    "assets/patcher_icon.ico",
     "exe_compat.py",
     "convert_videos.ps1",
     "convert_znm.py",
@@ -80,10 +86,12 @@ TOOLS_ALLOW = [
     "install_port.py",
     "import_hd.py",
     "import_saves.py",
+    "import_language_pack.py",
     "package_deck.py",
     "package_dev.py",
     "package_release.py",
     "export_public_repo.py",
+    "updater.py",
     "extract_ambient.py",
     "extract_hangar.py",
     "extract_icon.py",
@@ -128,7 +136,7 @@ TEXT_EXTS = {
     ".py", ".gd", ".tscn", ".md", ".sh", ".json", ".js", ".c", ".rc",
     ".toml", ".txt", ".gdshader", ".gdshaderinc", ".gdextension", ".uid", ".ps1",
 }
-TEXT_NAMES = {"project.godot", ".gitignore", "LICENSE", "SWE1R-Godot"}
+TEXT_NAMES = {"project.godot", ".gitignore", "LICENSE", "VERSION", "SWE1R-Godot"}
 PRIVACY_NEEDLES_HEX = ("616c6578616e646572", "616c657868", "6869727468", "676d61696c")
 PRIVACY_RE = re.compile("|".join(bytes.fromhex(h).decode() for h in PRIVACY_NEEDLES_HEX), re.IGNORECASE)
 
@@ -160,7 +168,7 @@ def collect_files(target_os: str) -> list[Path]:
         out.append(require_file(rel))
 
     out.append(require_file("game/project.godot"))
-    for sub in ["game/scenes", "game/scripts", "game/shaders", "game/addons/webrtc_native"]:
+    for sub in ["game/scenes", "game/scripts", "game/shaders", "game/locales", "game/addons/webrtc_native"]:
         base = ROOT / sub
         for path in sorted(base.rglob("*")):
             if not path.is_file():
@@ -242,7 +250,7 @@ def build_linux_tarball(output: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=["win64", "linux", "all"], default="all")
-    parser.add_argument("--version", default="v0.2.1")
+    parser.add_argument("--version", default=DEFAULT_VERSION)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
 

@@ -6,6 +6,7 @@ engine/
 tools/venv/
 tools/downloads/
 game/addons/webrtc_native/lib/
+.update-staging/
 # Godot, Python, Node & build caches
 game/.godot/
 patcher/.godot/

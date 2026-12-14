@@ -29,6 +29,7 @@ var sfx_volume := 225.0 / 255.0   # sound_sfx_volume, default 0xe1 (0x422100)
 var music_volume := 200.0 / 255.0  # sound_music_volume, default 0xc8
 var racing := false               # a race is up ('Test' exists): fade mode 1 keeps the queued track
 var music_dim := false            # UpdateMusic: 0.1 gain while the pause menu scrolls
+var audio_language := "en"
 var _bank: Array = []
 var _streams := {}
 var _players: Array[AudioStreamPlayer] = []
@@ -562,7 +563,45 @@ func _process(dt: float) -> void:
 	_update_music(dt)
 
 
+func available_audio_languages() -> PackedStringArray:
+	var out := PackedStringArray(["en"])
+	for lang: String in ["de", "fr", "es", "it"]:
+		var base := "res://data/locales/%s" % lang
+		var has_wavs := false
+		var sounds_dir := base + "/sounds"
+		if DirAccess.dir_exists_absolute(sounds_dir):
+			for fname: String in DirAccess.get_files_at(sounds_dir):
+				if fname.get_extension().to_lower() == "wav":
+					has_wavs = true
+					break
+		var has_vids := false
+		var vids_dir := base + "/videos"
+		if DirAccess.dir_exists_absolute(vids_dir):
+			for fname: String in DirAccess.get_files_at(vids_dir):
+				if fname.get_extension().to_lower() == "ogv":
+					has_vids = true
+					break
+		if has_wavs or has_vids:
+			out.append(lang)
+	return out
+
+
+func set_audio_language(lang: String) -> bool:
+	var norm := lang.to_lower()
+	if norm != "en" and not available_audio_languages().has(norm):
+		return false
+	if audio_language != norm:
+		audio_language = norm
+		_streams.clear()
+	return true
+
+
 func _stream(f: int) -> AudioStreamWAV:
 	if not _streams.has(f):
-		_streams[f] = AudioStreamWAV.load_from_file("res://data/sounds/%d.wav" % f)
+		var path := "res://data/sounds/%d.wav" % f
+		if audio_language != "en":
+			var lp := "res://data/locales/%s/sounds/%d.wav" % [audio_language, f]
+			if FileAccess.file_exists(lp):
+				path = lp
+		_streams[f] = AudioStreamWAV.load_from_file(path)
 	return _streams[f]

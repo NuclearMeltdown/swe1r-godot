@@ -20,12 +20,12 @@ LAUNCHER_DIR = ROOT / "tools" / "launcher"
 BUILD_DIR = ROOT / "tools" / "build"
 ENGINE_EXE = ROOT / "engine" / "Godot_v4.7.2-stable_win64.exe"
 BADGE_PNG = ASSETS_DIR / "godot_badge.png"
-LAUNCHER_ICO = ASSETS_DIR / "godot_launcher.ico"
+LAUNCHER_ICO = ASSETS_DIR / "patcher_icon.ico"
 OUT_EXE = BUILD_DIR / "SWE1R-Godot.exe"
 
 
 def extract_godot_icons(engine_exe: Path = ENGINE_EXE) -> tuple[Path, Path]:
-    """Extract raw multi-size ICO and 256x256 RGBA PNG from portable Godot Windows EXE."""
+    """Extract 256x256 RGBA Godot badge PNG from portable Godot Windows EXE (for Steam cover badges)."""
     import pefile  # local venv dependency
 
     if not engine_exe.is_file():
@@ -72,7 +72,6 @@ def extract_godot_icons(engine_exe: Path = ENGINE_EXE) -> tuple[Path, Path]:
         png_best = extract_icon.dib_png(images[largest])
 
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    LAUNCHER_ICO.write_bytes(bytes(ico))
     BADGE_PNG.write_bytes(png_best)
     return BADGE_PNG, LAUNCHER_ICO
 

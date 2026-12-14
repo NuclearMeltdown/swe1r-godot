@@ -1,10 +1,10 @@
 #include <winver.h>
 
-1 ICON "../assets/godot_launcher.ico"
+1 ICON "../assets/patcher_icon.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,2,1,0
-PRODUCTVERSION 0,2,1,0
+FILEVERSION 0,2,2,0
+PRODUCTVERSION 0,2,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS__WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "NuclearMeltdown"
             VALUE "FileDescription", "SWE1R-Godot Launcher"
-            VALUE "FileVersion", "0.2.1.0"
+            VALUE "FileVersion", "0.2.2.0"
             VALUE "InternalName", "SWE1R-Godot"
             VALUE "LegalCopyright", "GNU GPL-3.0"
             VALUE "OriginalFilename", "SWE1R-Godot.exe"
             VALUE "ProductName", "SWE1R-Godot"
-            VALUE "ProductVersion", "0.2.1.0"
+            VALUE "ProductVersion", "0.2.2.0"
         END
     END
     BLOCK "VarFileInfo"

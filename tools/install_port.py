@@ -21,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -142,6 +143,36 @@ def run(command: list[str], log: Path, env: dict | None = None):
         raise RuntimeError(f"{Path(command[0]).name} exited with code {result.returncode}. Details: {log}")
 
 
+def _select_ffmpeg_asset(assets: list[dict], is_win: bool) -> dict:
+    plat = "win64" if is_win else "linux64"
+    ext = "zip" if is_win else r"tar\.xz"
+    pat = re.compile(rf"^ffmpeg-n(\d+(?:\.\d+)*)-[^/]*-{plat}-gpl-[\d.]+\.{ext}$")
+    matches = []
+    for asset in assets:
+        m = pat.match(asset.get("name", ""))
+        if m:
+            ver = tuple(int(p) for p in m.group(1).split("."))
+            matches.append((ver, asset["name"], asset))
+    if matches:
+        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return matches[0][2]
+    master_pat = re.compile(rf"^ffmpeg-(?:master-latest|N-\d+-g[0-9a-f]+)-{plat}-gpl\.{ext}$")
+    for asset in assets:
+        if master_pat.match(asset.get("name", "")):
+            return asset
+    raise ValueError(f"No compatible FFmpeg release asset found for {plat}.")
+
+
+def _safe_extract_zip(archive: Path, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    with zipfile.ZipFile(archive, "r") as zf:
+        for member in zf.infolist():
+            target = (dest_resolved / member.filename).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise ValueError(f"Unsafe zip member path: {member.filename}")
+        zf.extractall(dest_resolved)
+
+
 def get_ffmpeg(provided: Path | None, progress: Progress, optional: bool = True) -> Path | None:
     if provided:
         if not provided.is_file():
@@ -151,35 +182,71 @@ def get_ffmpeg(provided: Path | None, progress: Progress, optional: bool = True)
     if system and shutil.which("ffprobe", path=str(Path(system).parent)):
         return Path(system)
     runtime = ROOT / ".runtime"
-    found = list(runtime.glob("ffmpeg*/bin/ffmpeg")) + list(runtime.glob("ffmpeg*/bin/ffmpeg.exe"))
+    is_win = (os.name == "nt")
+    pattern = "ffmpeg*/bin/ffmpeg.exe" if is_win else "ffmpeg*/bin/ffmpeg"
+    found = [p for p in runtime.glob(pattern) if p.is_file()]
     if found:
         return found[0]
-    if optional:
-        return None
-    if sys.platform != "linux":
-        raise ValueError("FFmpeg is missing. Pass --ffmpeg with the full path to ffmpeg.exe.")
-    progress.emit("runtime", "Downloading video converter ...", 5)
-    request = urllib.request.Request("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest",
-                                     headers={"User-Agent": "swe1r-godot-installer"})
-    with urllib.request.urlopen(request, timeout=45) as response:
-        release = json.load(response)
-    asset = next(x for x in release["assets"] if x["name"] == "ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz")
-    digest = asset.get("digest", "")
-    if not digest.startswith("sha256:"):
-        raise ValueError("FFmpeg release digest is unavailable.")
-    runtime.mkdir(exist_ok=True)
-    archive = runtime / "ffmpeg-download.tar.xz"
-    with urllib.request.urlopen(asset["browser_download_url"], timeout=180) as response, archive.open("wb") as f:
-        shutil.copyfileobj(response, f)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest.split(":", 1)[1]:
-        raise ValueError("Downloaded FFmpeg checksum mismatch.")
-    with tarfile.open(archive) as tar:
-        tar.extractall(runtime, filter="data")
-    archive.unlink()
-    found = list(runtime.glob("ffmpeg*/bin/ffmpeg"))
-    if not found:
-        raise ValueError("FFmpeg executable missing from archive.")
-    return found[0]
+    if not is_win and sys.platform != "linux":
+        if optional:
+            return None
+        raise ValueError("FFmpeg is missing. Pass --ffmpeg with the full path to ffmpeg.")
+    try:
+        progress.emit("runtime", "Downloading portable FFmpeg for video cutscenes ...", 5)
+        request = urllib.request.Request("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest",
+                                         headers={"User-Agent": "swe1r-godot-installer"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            release = json.load(response)
+        asset = _select_ffmpeg_asset(release.get("assets", []), is_win)
+        digest = asset.get("digest", "")
+        if not digest.startswith("sha256:"):
+            raise ValueError("FFmpeg release digest is unavailable.")
+        runtime.mkdir(parents=True, exist_ok=True)
+        suffix = ".zip" if is_win else ".tar.xz"
+        archive = runtime / f"ffmpeg-download{suffix}"
+        part = runtime / f"ffmpeg-download{suffix}.part"
+        total = int(asset.get("size") or 0)
+        done = 0
+        last_mib = -1
+        h = hashlib.sha256()
+        with urllib.request.urlopen(asset["browser_download_url"], timeout=180) as response, part.open("wb") as f:
+            while True:
+                chunk = response.read(131072)
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                mib = done // 1048576
+                if total > 0 and mib != last_mib:
+                    last_mib = mib
+                    pct = 5 + min(4, int(4 * done / total))
+                    progress.emit("runtime", f"Downloading portable FFmpeg ({mib} / {max(1, total // 1048576)} MiB) ...", pct)
+        if h.hexdigest() != digest.split(":", 1)[1].lower():
+            part.unlink(missing_ok=True)
+            raise ValueError("Downloaded FFmpeg checksum mismatch.")
+        part.replace(archive)
+        progress.emit("runtime", "Extracting portable FFmpeg ...", 9)
+        if is_win:
+            _safe_extract_zip(archive, runtime)
+        else:
+            with tarfile.open(archive) as tar:
+                tar.extractall(runtime, filter="data")
+        archive.unlink(missing_ok=True)
+        found = [p for p in runtime.glob(pattern) if p.is_file()]
+        if not found:
+            raise ValueError("FFmpeg executable missing from archive.")
+        if not is_win:
+            found[0].chmod(0o755)
+            probe = found[0].with_name("ffprobe")
+            if probe.is_file():
+                probe.chmod(0o755)
+        return found[0]
+    except Exception as exc:
+        if optional:
+            progress.emit("movies_warn", f"Could not download FFmpeg ({exc}) — skipping cutscenes ...", 9)
+            return None
+        raise
 
 
 def write_launchers(destination: Path, engine_name: str, deck: bool, final_destination: Path | None = None):
@@ -314,6 +381,27 @@ def install_status(target: Path) -> dict:
             pass
 
     movies = len(list(videos_dir.glob("*.ogv"))) if videos_dir.is_dir() else 0
+    language_packs: dict[str, dict] = {}
+    locales_dir = data_dir / "locales"
+    if locales_dir.is_dir():
+        for lang_dir in sorted(p for p in locales_dir.iterdir() if p.is_dir()):
+            mf_file = lang_dir / "manifest.json"
+            if mf_file.is_file():
+                try:
+                    mf = json.loads(mf_file.read_text(encoding="utf-8"))
+                    language_packs[lang_dir.name] = {
+                        "texts": bool(mf.get("texts", False)),
+                        "sounds": int(mf.get("sounds", 0)),
+                        "videos": int(mf.get("videos", 0)),
+                    }
+                    continue
+                except Exception:
+                    pass
+            texts_ok = (lang_dir / "texts.json").is_file()
+            sounds_cnt = len(list((lang_dir / "sounds").glob("*.wav"))) if (lang_dir / "sounds").is_dir() else 0
+            videos_cnt = len(list((lang_dir / "videos").glob("*.ogv"))) if (lang_dir / "videos").is_dir() else 0
+            if texts_ok or sounds_cnt or videos_cnt:
+                language_packs[lang_dir.name] = {"texts": texts_ok, "sounds": sounds_cnt, "videos": videos_cnt}
     installed = setup_path.is_file() and (data_dir / "tracks/24/track.json").is_file()
     edition = str(setup_data.get("edition") or marker.get("edition") or ("pc" if installed else ""))
     sc_status = (
@@ -330,6 +418,7 @@ def install_status(target: Path) -> dict:
         "hd_pods": hd_pods,
         "hd_fonts": hd_fonts,
         "movies": movies,
+        "language_packs": language_packs,
         "steam_shortcut": sc_status,
     }
 
@@ -349,6 +438,51 @@ def _godot_import_and_verify(engine: Path, game_dir: Path, data_dir: Path, log: 
                      "sounds/ambient.json", "tracks/24/track.json"]:
         if not (data_dir / required).is_file():
             raise ValueError(f"Converted game data incomplete: {required}")
+
+
+def run_movies_step(anims_dir: Path, ffmpeg: Path, clips: list[str], out_dir: Path, progress: Progress,
+                    log: Path, env: dict, pct_base: int = 58, pct_span: int = 12) -> int:
+    cmd = [
+        sys.executable, "-I", str(TOOLS / "convert_znm.py"), str(anims_dir),
+        "--ffmpeg", str(ffmpeg), "--clips", *clips, "--output", str(out_dir),
+        "--skip-missing", "--progress-jsonl",
+    ]
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    assert proc.stdout is not None
+    lines: list[str] = []
+    for raw in proc.stdout:
+        raw = raw.strip()
+        if not raw:
+            continue
+        lines.append(raw)
+        if raw.startswith("{"):
+            try:
+                ev = json.loads(raw)
+                sub_pct = int(ev.get("percent", 0))
+                scaled = pct_base + int((sub_pct / 100.0) * pct_span)
+                progress.emit(
+                    "movies",
+                    str(ev.get("message", "Converting original cutscenes ...")),
+                    scaled,
+                    clip_index=int(ev.get("clip_index", 0)),
+                    clip_total=int(ev.get("clip_total", 0)),
+                    clip_name=str(ev.get("clip_name", "")),
+                    clip_percent=int(ev.get("clip_percent", 0)),
+                )
+                continue
+            except Exception:
+                pass
+    rc = proc.wait()
+    with log.open("a", encoding="utf-8") as f:
+        for l in lines:
+            f.write(l + "\n")
+    if rc != 0:
+        raise RuntimeError(f"convert_znm.py exited with code {rc}. Details: {log}")
+    return len(list(out_dir.glob("*.ogv"))) if out_dir.is_dir() else 0
 
 
 def install(args, progress: Progress):
@@ -401,14 +535,15 @@ def install(args, progress: Progress):
             run([sys.executable, "-I", str(TOOLS / "setup_data.py"), str(canonical)], log, env)
             movies_count = 0
             if ffmpeg:
-                progress.emit("movies", "Converting original cutscenes ...", 62)
-                run([sys.executable, "-I", str(TOOLS / "convert_znm.py"), str(canonical / "data/anims"),
-                     "--ffmpeg", str(ffmpeg), "--clips", *MOVIES, "--output", str(data_stage / "videos")], log, env)
-                movies_count = len(list((data_stage / "videos").glob("*.ogv")))
+                progress.emit("movies", "Converting original cutscenes ...", 58)
+                movies_count = run_movies_step(canonical / "data/anims", ffmpeg, MOVIES, data_stage / "videos",
+                                               progress, log, env, pct_base=58, pct_span=12)
             else:
                 progress.emit("movies_skipped", "Optional FFmpeg not found — skipping video cutscenes ...", 66)
             if hd_pods != "none" or hd_fonts:
                 run_hd_step(resolved_source, data_stage, hd_pods, hd_fonts, progress, log, 70, 15)
+            if (data_final / "locales").is_dir():
+                shutil.copytree(data_final / "locales", data_stage / "locales", dirs_exist_ok=True)
             backup_data = None
             if data_final.exists():
                 backup_data = game_dir / (".data-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
@@ -473,10 +608,9 @@ def install(args, progress: Progress):
         run([sys.executable, "-I", str(TOOLS / "setup_data.py"), str(canonical)], log, env)
         movies_count = 0
         if ffmpeg:
-            progress.emit("movies", "Converting original cutscenes ...", 62)
-            run([sys.executable, "-I", str(TOOLS / "convert_znm.py"), str(canonical / "data/anims"),
-                 "--ffmpeg", str(ffmpeg), "--clips", *MOVIES, "--output", str(data / "videos")], log, env)
-            movies_count = len(list((data / "videos").glob("*.ogv")))
+            progress.emit("movies", "Converting original cutscenes ...", 58)
+            movies_count = run_movies_step(canonical / "data/anims", ffmpeg, MOVIES, data / "videos",
+                                           progress, log, env, pct_base=58, pct_span=12)
         else:
             progress.emit("movies_skipped", "Optional FFmpeg not found — skipping video cutscenes ...", 66)
         if hd_pods != "none" or hd_fonts:
@@ -621,11 +755,23 @@ def steam_shortcut_action(args, progress: Progress):
     progress.emit("done", msg, 100, steam_shortcut=res)
 
 
+def import_lang_action(args, progress: Progress):
+    import import_language_pack
+    target = (args.target or ROOT).expanduser().resolve()
+    data_dir = target / "game" / "data"
+    emitter = import_language_pack._Emit(False, lambda ph, msg, pct, **kw: progress.emit(ph, msg, pct, **kw))
+    if args.action == "remove-lang":
+        import_language_pack.remove_pack(args.lang, data_dir, emitter)
+    else:
+        import_language_pack.import_pack(args.lang, args.source, data_dir, ffmpeg=args.ffmpeg, progress=emitter)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["scan", "check", "install", "hd-update", "import-saves", "steam-shortcut", "status"])
+    parser.add_argument("action", choices=["scan", "check", "install", "hd-update", "import-saves", "import-lang", "remove-lang", "steam-shortcut", "status"])
     parser.add_argument("--source", type=Path)
     parser.add_argument("--target", type=Path)
+    parser.add_argument("--lang", choices=["en", "de", "fr", "es", "it"], default="de")
     parser.add_argument("--in-place", action="store_true")
     parser.add_argument("--tables-exe", type=Path)
     parser.add_argument("--godot", type=Path)
@@ -662,6 +808,11 @@ def main() -> int:
             if not args.source:
                 parser.error("--source is required")
             import_saves_action(args, progress)
+            return 0
+        if args.action in ("import-lang", "remove-lang"):
+            if args.action == "import-lang" and not args.source:
+                parser.error("--source is required")
+            import_lang_action(args, progress)
             return 0
         if args.action == "steam-shortcut":
             steam_shortcut_action(args, progress)

@@ -13,6 +13,7 @@ const P_PAD := 24
 const P_KEYS := 26
 const P_LANGUAGE := 90040
 const LANGUAGE_ROW := 90041
+const AUDIO_LANGUAGE_ROW := 90042
 const SUBPAGES := {29: P_VIDEO, 30: P_AUDIO, 31: P_PAD, 32: P_KEYS,34:P_LANGUAGE}
 
 # keyboard page value cells: id -> [action, slot]; slot -1 = the action's only key
@@ -58,6 +59,7 @@ func _init(ui: PcUi) -> void:
 	pc = ui
 	pc.opened.connect(_opened)
 	Controls.language_changed.connect(_language_changed)
+	Controls.audio_language_changed.connect(_language_changed)
 	# Reuse the native page's header, selector and OK/Cancel/Default/Restore widgets.
 	if PcUi.find_page(P_LANGUAGE).is_empty():
 		var language_page := PcUi.find_page(P_VIDEO).duplicate(true)
@@ -88,6 +90,11 @@ func _opened(page: int) -> void:
 			pc.spin_ids[LANGUAGE_ROW] = true
 			pc.dropdown_ids[LANGUAGE_ROW] = true
 			pc.box_off[LANGUAGE_ROW] = true
+			pc.clone(LANGUAGE_ROW, AUDIO_LANGUAGE_ROW, 36)
+			pc.spin_ids[AUDIO_LANGUAGE_ROW] = true
+			pc.dropdown_ids[AUDIO_LANGUAGE_ROW] = true
+			pc.box_off[AUDIO_LANGUAGE_ROW] = true
+			pc.on_ids[AUDIO_LANGUAGE_ROW] = true
 		P_VIDEO:
 			pc.off_ids[103] = true
 			pc.off_match.append([1, 1, 361])   # the model detail heading
@@ -221,6 +228,7 @@ func _defaults(page: int) -> void:
 			Controls.apply_hd()
 		P_LANGUAGE:
 			Controls.set_language("en")
+			Controls.set_audio_language("en")
 		P_AUDIO:
 			Controls.audio = Controls.DEFAULT_AUDIO.duplicate()
 			Controls.apply_audio()
@@ -234,14 +242,23 @@ func _edit(page: int, id: int, kind: String) -> void:
 	var d := -1 if kind == "left" else 1
 	match page:
 		P_LANGUAGE:
-			if id != LANGUAGE_ROW:
-				return
-			var languages := Ui320.available_languages()
-			var index := languages.find(Controls.language)
-			if kind == "press":
-				pc.open_popup(id,PackedStringArray(Array(languages).map(func(code: String) -> String: return Controls.LANGUAGE_LABELS[code])),index)
-				return
-			Controls.set_language(languages[pc.popup.sel if kind == "pick" else posmod(index+d,languages.size())])
+			if id == LANGUAGE_ROW:
+				var languages := Ui320.available_languages()
+				var index := languages.find(Controls.language)
+				if kind == "press":
+					pc.open_popup(id,PackedStringArray(Array(languages).map(func(code: String) -> String: return Controls.LANGUAGE_LABELS[code])),index)
+					return
+				Controls.set_language(languages[pc.popup.sel if kind == "pick" else posmod(index+d,languages.size())])
+			elif id == AUDIO_LANGUAGE_ROW:
+				var audio_langs := Sfx.available_audio_languages()
+				var aindex := maxi(audio_langs.find(Controls.audio_language), 0)
+				if kind == "press":
+					pc.open_popup(id, PackedStringArray(Array(audio_langs).map(func(code: String) -> String:
+						if audio_langs.size() <= 1 and code == "en":
+							return Ui320.own("ENGLISH (STOCK)", "ENGLISCH (STANDARD)")
+						return str(Controls.LANGUAGE_LABELS.get(code, code.to_upper())))), aindex)
+					return
+				Controls.set_audio_language(audio_langs[pc.popup.sel if kind == "pick" else posmod(aindex + d, audio_langs.size())])
 		P_VIDEO:
 			var l := Controls.resolutions()
 			match id:
@@ -419,7 +436,12 @@ func _refresh(page: int) -> void:
 	match page:
 		P_LANGUAGE:
 			pc.texts[1] = Ui320.own("LANGUAGE","SPRACHE")
-			pc.texts[LANGUAGE_ROW] = Ui320.own("LANGUAGE  ","SPRACHE  ")+str(Controls.LANGUAGE_LABELS[Controls.language])
+			pc.texts[LANGUAGE_ROW] = Ui320.own("LANGUAGE  ","SPRACHE  ")+str(Controls.LANGUAGE_LABELS.get(Controls.language, Controls.language.to_upper()))
+			var audio_langs := Sfx.available_audio_languages()
+			var audio_lbl := str(Controls.LANGUAGE_LABELS.get(Controls.audio_language, Controls.audio_language.to_upper()))
+			if audio_langs.size() <= 1 and Controls.audio_language == "en":
+				audio_lbl = Ui320.own("ENGLISH (STOCK)", "ENGLISCH (STANDARD)")
+			pc.texts[AUDIO_LANGUAGE_ROW] = Ui320.own("VOICE & VIDEO LANGUAGE  ", "SPRACHAUSGABE & VIDEOS  ") + audio_lbl
 		P_VIDEO:
 			pc.texts[V_FULL] = Ui320.own("FULLSCREEN","VOLLBILD")
 			pc.texts[V_RES] = Ui320.own("RESOLUTION  ","AUFLÖSUNG  ")+_res_name(Controls.resolution)

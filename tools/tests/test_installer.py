@@ -10,10 +10,15 @@ from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
+import convert_znm  # noqa: E402
 import exe_compat  # noqa: E402
+import gzip
+import io
+import import_language_pack  # noqa: E402
 import import_saves  # noqa: E402
 import install_port as installer  # noqa: E402
 import steam_shortcut  # noqa: E402
+import zipfile
 
 
 class InstallerTests(unittest.TestCase):
@@ -334,6 +339,130 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "could not be parsed safely"):
                 steam_shortcut.add_shortcut(port, close_steam=False, home=fake_home)
         self.assertEqual(vdf_path.read_bytes(), corrupt)
+
+    def test_import_language_pack_folder_zip_status_and_remove(self):
+        port = self.root / "loc_port"
+        data_dir = port / "game" / "data"
+        (data_dir / "tracks" / "24").mkdir(parents=True)
+        (data_dir / "sounds").mkdir(parents=True)
+        (data_dir / "setup.json").write_text('{"edition":"steam"}', encoding="utf-8")
+        (data_dir / "tracks/24/track.json").write_text("{}", encoding="utf-8")
+        (data_dir / "texts.json").write_text('{"M374":"Tournament","TAUNT0":"Fast"}', encoding="utf-8")
+        (data_dir / "sounds/names.json").write_text('{"ani_hello.wav":42}', encoding="utf-8")
+
+        pack_dir = self.root / "fr_pack"
+        (pack_dir / "wavs" / "22k").mkdir(parents=True)
+        (pack_dir / "racer.tab").write_bytes(b"MONDOTEXT_H_0374\tTournoi FR\r\n")
+        (pack_dir / "wavs" / "22k" / "ANI_HELLO.WAV").write_bytes(b"RIFFtest")
+
+        mf = import_language_pack.import_pack("fr", pack_dir, data_dir)
+        self.assertTrue(mf["texts"])
+        self.assertEqual(mf["sounds"], 1)
+        self.assertEqual(mf["videos"], 0)
+        self.assertTrue((data_dir / "locales/fr/sounds/42.wav").is_file())
+        self.assertTrue((data_dir / "locales/fr/sounds/.gdignore").is_file())
+        self.assertEqual(json.loads((data_dir / "locales/fr/texts.json").read_text(encoding="utf-8"))["M374"], "Tournoi FR")
+
+        st = installer.install_status(port)
+        self.assertEqual(st["language_packs"]["fr"]["sounds"], 1)
+        self.assertTrue(st["language_packs"]["fr"]["texts"])
+
+        # ZIP pack import + zip-slip guard
+        zip_path = self.root / "es_pack.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("es/racer.tab", "MONDOTEXT_H_0374\tTorneo ES\r\n")
+            zf.writestr("es/ani_hello.wav", b"RIFFes")
+        mf_es = import_language_pack.import_pack("es", zip_path, data_dir)
+        self.assertEqual(mf_es["sounds"], 1)
+        self.assertTrue((data_dir / "locales/es/sounds/42.wav").is_file())
+
+        bad_zip = self.root / "bad_pack.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../escape.wav", b"bad")
+        with self.assertRaisesRegex(ValueError, "Unsafe archive entry"):
+            import_language_pack.import_pack("it", bad_zip, data_dir)
+
+        rem = import_language_pack.remove_pack("fr", data_dir)
+        self.assertTrue(rem["removed"])
+        self.assertFalse((data_dir / "locales/fr").exists())
+
+    def test_get_ffmpeg_ignores_wrong_platform_binary(self):
+        fake_root = self.root / "fake_root"
+        lin_ff = fake_root / ".runtime" / "ffmpeg-n9-lin" / "bin" / "ffmpeg"
+        win_ff = fake_root / ".runtime" / "ffmpeg-n9-win" / "bin" / "ffmpeg.exe"
+        lin_ff.parent.mkdir(parents=True)
+        win_ff.parent.mkdir(parents=True)
+        lin_ff.write_bytes(b"ELF")
+        win_ff.write_bytes(b"MZ")
+        with mock.patch.object(installer, "ROOT", fake_root), \
+             mock.patch.object(installer.shutil, "which", return_value=None):
+            got = installer.get_ffmpeg(None, installer.Progress(None), optional=True)
+        if installer.os.name == "nt":
+            self.assertEqual(got, win_ff)
+        else:
+            self.assertEqual(got, lin_ff)
+
+    def test_convert_znm_progress_parsing_and_callback_events(self):
+        self.assertEqual(convert_znm._parse_progress_us("out_time_us=1250000"), 1250000)
+        self.assertEqual(convert_znm._parse_progress_us("out_time=00:00:13.500000"), 13500000)
+        self.assertIsNone(convert_znm._parse_progress_us("out_time=N/A"))
+        self.assertAlmostEqual(
+            convert_znm._probe_duration_s({"format": {"duration": "27.0"}}, {"duration": "26.5"}), 27.0
+        )
+        self.assertAlmostEqual(
+            convert_znm._probe_duration_s({}, {"nb_frames": "405", "r_frame_rate": "15/1"}), 27.0
+        )
+
+        anims = self.root / "anims"
+        anims.mkdir()
+        for clip in ("Goldie", "PlanetA"):
+            with gzip.open(anims / f"{clip}.znm", "wb") as f:
+                f.write(b"fake-snm")
+        out_dir = self.root / "vid_out"
+        fake_ff = self.root / "ffmpeg.exe"
+        fake_ff.write_bytes(b"MZ")
+
+        probe_json = json.dumps({
+            "format": {"duration": "20.0"},
+            "streams": [{"codec_type": "video", "codec_name": "sanm", "width": 640, "height": 272},
+                        {"codec_type": "audio"}],
+        })
+
+        class _FakeProc:
+            def __init__(self, lines):
+                self.stdout = io.StringIO("\n".join(lines) + "\n")
+            def wait(self):
+                return 0
+
+        events: list[dict] = []
+
+        def fake_popen(cmd, **kwargs):
+            out_path = Path(cmd[-1])
+            out_path.write_bytes(b"encoded")
+            if "-c:v" in cmd:
+                return _FakeProc(["out_time_us=5000000", "out_time_us=10000000", "out_time_us=20000000", "progress=end"])
+            return _FakeProc(["out_time_us=20000000", "progress=end"])
+
+        with mock.patch.object(convert_znm.subprocess, "check_output", return_value=probe_json), \
+             mock.patch.object(convert_znm.subprocess, "Popen", side_effect=fake_popen):
+            total = convert_znm.convert(
+                anims, fake_ff, ["Goldie", "MissingClip", "PlanetA"],
+                output=out_dir, skip_missing=True, progress_cb=events.append,
+            )
+
+        self.assertEqual(total, 2)
+        self.assertTrue((out_dir / "Goldie.ogv").is_file())
+        self.assertTrue((out_dir / "PlanetA.mp3").is_file())
+        self.assertGreater(len(events), 4)
+        self.assertEqual(events[0]["clip_index"], 1)
+        self.assertEqual(events[0]["clip_total"], 2)
+        self.assertEqual(events[0]["clip_name"], "Goldie")
+        self.assertEqual(events[0]["clip_percent"], 0)
+        self.assertEqual(events[-1]["clip_index"], 2)
+        self.assertEqual(events[-1]["clip_total"], 2)
+        self.assertEqual(events[-1]["clip_name"], "PlanetA")
+        self.assertEqual(events[-1]["clip_percent"], 100)
+        self.assertEqual(events[-1]["percent"], 100)
 
 
 if __name__ == "__main__":

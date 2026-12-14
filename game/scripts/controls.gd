@@ -1,5 +1,6 @@
 extends Node
 signal language_changed(language: String)
+signal audio_language_changed(language: String)
 signal hd_models_changed(enabled: bool)
 ## Registers the input map in code so it stays readable and versionable, and keeps the player's
 ## settings (video, audio, bindings) in user://settings.cfg. Without that file nothing is touched.
@@ -101,7 +102,14 @@ var hd_models := true
 var hd_ui := true
 var audio := DEFAULT_AUDIO.duplicate()
 var language := "en"
-const LANGUAGE_LABELS := {"en":"ENGLISH","de":"DEUTSCH"}
+var audio_language := "en"
+const LANGUAGE_LABELS := {
+	"en": "ENGLISH",
+	"de": "DEUTSCH",
+	"fr": "FRANÇAIS",
+	"es": "ESPAÑOL",
+	"it": "ITALIANO",
+}
 
 
 var debug_bindings := false
@@ -116,8 +124,12 @@ var _mouse_hidden := false
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	debug_bindings = OS.get_cmdline_user_args().has("--debug") or OS.get_cmdline_user_args().has("--test")
-	language = "de" if OS.get_locale_language() == "de" and Ui320.available_languages().has("de") else "en"
+	var sys_lang := OS.get_locale_language().left(2).to_lower()
+	language = sys_lang if Ui320.available_languages().has(sys_lang) else "en"
+	audio_language = sys_lang if Sfx.available_audio_languages().has(sys_lang) else "en"
 	_apply_window_icon()
+	_apply_window_title()
+	get_window().title_changed.connect(_apply_window_title)
 	for action in KEYS:
 		_ensure(action)
 	_ensure("pause")
@@ -140,10 +152,13 @@ func _ready() -> void:
 		graphics_quality = 0
 	_load()
 	set_language(language)
+	set_audio_language(audio_language)
 	# Explicit launch options override the saved video values for this run, without saving them.
 	for arg in OS.get_cmdline_user_args():
 		if arg.begins_with("--language="):
 			set_language(arg.trim_prefix("--language=").to_lower())
+		if arg.begins_with("--audio-language="):
+			set_audio_language(arg.trim_prefix("--audio-language=").to_lower())
 		if arg.begins_with("--window="):
 			var dimensions := arg.trim_prefix("--window=").split("x")
 			if dimensions.size() == 2 and dimensions[0].is_valid_int() and dimensions[1].is_valid_int():
@@ -172,6 +187,7 @@ func _ready() -> void:
 		if arg == "--no-hd-ui": hd_ui = false
 	apply_hd()
 	apply_video.call_deferred()
+	_apply_window_title.call_deferred()
 
 
 ## Puts the default keys (pad false) or controller bindings (pad true) back.
@@ -364,6 +380,13 @@ func apply_video() -> void:
 		w.move_to_center()
 	_render_scale()
 	_apply_window_icon()
+	_apply_window_title()
+
+
+func _apply_window_title() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	DisplayServer.window_set_title(str(ProjectSettings.get_setting("application/config/name", "Episode One Racer")))
 
 
 func _apply_window_icon() -> void:
@@ -414,7 +437,7 @@ func snapshot() -> Dictionary:
 			lensflare = lensflare, aspect_mode = aspect_mode,
 			graphics_quality = graphics_quality, texture_filter = texture_filter, bloom = bloom, rumble = rumble,
 			hd_models = hd_models, hd_ui = hd_ui,
-			audio = audio.duplicate(), language = language, events = {}}
+			audio = audio.duplicate(), language = language, audio_language = audio_language, events = {}}
 	for a in KEYS:
 		d.events[a] = InputMap.action_get_events(a)
 	return d
@@ -442,6 +465,7 @@ func restore(d: Dictionary) -> void:
 	hd_ui = bool(d.get("hd_ui", hd_ui))
 	audio = d.audio.duplicate()
 	set_language(str(d.get("language",language)))
+	set_audio_language(str(d.get("audio_language", audio_language)))
 	for a in d.events:
 		InputMap.action_erase_events(a)
 		for e: InputEvent in d.events[a]:
@@ -458,9 +482,18 @@ func set_language(value: String) -> void:
 		language_changed.emit(language)
 
 
+func set_audio_language(value: String) -> void:
+	var norm := value.to_lower()
+	var next := norm if Sfx.available_audio_languages().has(norm) else "en"
+	if Sfx.set_audio_language(next):
+		audio_language = next
+		audio_language_changed.emit(audio_language)
+
+
 func save(path := SETTINGS) -> void:
 	var c := ConfigFile.new()
 	c.set_value("interface","language",language)
+	c.set_value("interface", "audio_language", audio_language)
 	c.set_value("video", "render_resolution", resolution)
 	c.set_value("video", "fullscreen", fullscreen)
 	c.set_value("video", "window_size", window_size)
@@ -489,6 +522,9 @@ func _load(path := SETTINGS) -> void:
 		return
 	var requested_language: String = c.get_value("interface","language",language)
 	set_language(requested_language if Ui320.available_languages().has(requested_language) else "en")
+	var default_audio_lang := language if Sfx.available_audio_languages().has(language) else "en"
+	var requested_audio: String = str(c.get_value("interface", "audio_language", default_audio_lang))
+	set_audio_language(requested_audio)
 	var old: Vector2i = c.get_value("video", "resolution", DEFAULT_RES)   # the old window size, ZERO = fullscreen
 	resolution = c.get_value("video", "render_resolution", Vector2i.ZERO)
 	fullscreen = c.get_value("video", "fullscreen", old == Vector2i.ZERO or old == DisplayServer.screen_get_size())

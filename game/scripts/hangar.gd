@@ -952,7 +952,8 @@ func _play_movie(requested := "") -> void:
 		return
 	var available: Array[String] = []
 	for clip in clips:
-		if FileAccess.file_exists("res://data/videos/%s.ogv" % clip):
+		var paths := _movie_paths(clip)
+		if FileAccess.file_exists(str(paths["video"])):
 			available.append(clip)
 	if available.is_empty():
 		push_warning("No converted cinematic files found in game/data/videos.")
@@ -1018,13 +1019,27 @@ func _fit_movie() -> void:
 	_movie_player.size = fitted
 
 
+func _movie_paths(clip: String) -> Dictionary:
+	var lang: String = Sfx.audio_language if Sfx else "en"
+	if lang != "en":
+		var local_video := "res://data/locales/%s/videos/%s.ogv" % [lang, clip]
+		if FileAccess.file_exists(local_video):
+			return {"video": local_video, "audio": "res://data/locales/%s/videos/%s.mp3" % [lang, clip]}
+	return {"video": "res://data/videos/%s.ogv" % clip, "audio": "res://data/videos/%s.mp3" % clip}
+
+
 func _show_movie() -> void:
 	if _movie_index >= _movie_queue.size():
 		_finish_movie_sequence()
 		return
 	var clip: String = _movie_queue[_movie_index]
-	var path := "res://data/videos/%s.ogv" % clip
-	var stream := load(path) as VideoStream
+	var paths := _movie_paths(clip)
+	var path := str(paths["video"])
+	var stream: VideoStream = ResourceLoader.load(path) as VideoStream if ResourceLoader.exists(path) else null
+	if stream == null and FileAccess.file_exists(path):
+		var theora := VideoStreamTheora.new()
+		theora.file = path
+		stream = theora
 	if not stream:
 		push_warning("Could not load cinematic: %s" % path)
 		_advance_movie()
@@ -1033,10 +1048,12 @@ func _show_movie() -> void:
 	_movie_player.stream = stream
 	_movie_player.play()
 	_movie_audio.stop()
-	var audio_path := "res://data/videos/%s.mp3" % clip
+	var audio_path := str(paths["audio"])
 	if FileAccess.file_exists(audio_path):
-		_movie_audio.stream = load(audio_path) as AudioStream
-		_movie_audio.play()
+		var astream: AudioStream = ResourceLoader.load(audio_path) as AudioStream if ResourceLoader.exists(audio_path) else AudioStreamMP3.load_from_file(audio_path)
+		if astream:
+			_movie_audio.stream = astream
+			_movie_audio.play()
 
 
 func _advance_movie() -> void:

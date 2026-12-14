@@ -71,10 +71,19 @@ def main():
     if "texts" in steps:
         run("import_texts.py", exe)
         run("extract_taunts.py", exe, DATA / "texts.json")
-        # Optional local German translation pack inside mod folder, if present.
-        german = pathlib.Path(opts["locale-de"]) if "locale-de" in opts else game / "mrgamefixer_data" / "bin" / "data" / "racer.tab"
-        if german.is_file():
-            run("import_texts.py", exe, "--tab=" + str(german), "--locale=de")
+        # Optional local translation packs (mod folder or localized retail data/racer.tab).
+        german = pathlib.Path(opts["locale-de"]) if "locale-de" in opts else exe_compat.child_icase(
+            exe_compat.child_icase(exe_compat.child_icase(game, "mrgamefixer_data"), "bin"), "data"
+        )
+        german_tab = exe_compat.child_icase(german, "racer.tab") if german.is_dir() else german
+        if german_tab.is_file():
+            run("import_texts.py", exe, "--tab=" + str(german_tab), "--locale=de")
+        data_tab = exe_compat.child_icase(exe_compat.child_icase(game, "data"), "racer.tab")
+        if data_tab.is_file():
+            import import_texts  # noqa: E402
+            detected = import_texts.detect_tab_locale(import_texts.read_tab(data_tab.read_bytes()))
+            if detected and detected != "en":
+                run("import_texts.py", exe, "--tab=" + str(data_tab), "--locale=" + detected)
         run("import_de_taunts.py")
     if "fonts" in steps:
         run("import_fonts.py", exe)

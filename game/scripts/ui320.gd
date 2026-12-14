@@ -9,6 +9,7 @@ extends Control
 const W := 320.0
 const H := 240.0
 const MAX_TEXTS := 128
+const SUPPORTED_LANGS := ["en", "de", "fr", "es", "it"]
 
 # sprite flags (swrSprite.flags)
 const MIRROR_X := 0x4
@@ -24,6 +25,7 @@ static var _font_tex: Array[Texture2D] = []
 static var _font_scale: Array[Vector2] = []
 static var _texts := {}         # texts.json
 static var _localized_texts := {}
+static var _own_texts := {}
 static var _raw_keys := {}      # English values -> original key, for data tables that kept plain labels
 static var _raw_bodies := {}
 static var _language := "en"
@@ -150,8 +152,10 @@ static func t(n: Variant) -> String:
 
 static func available_languages() -> PackedStringArray:
 	var languages := PackedStringArray(["en"])
-	if FileAccess.file_exists("res://data/locales/de/texts.json"):
-		languages.append("de")
+	for lang: String in ["de", "fr", "es", "it"]:
+		if FileAccess.file_exists("res://locales/%s.json" % lang) \
+				or FileAccess.file_exists("res://data/locales/%s/texts.json" % lang):
+			languages.append(lang)
 	return languages
 
 
@@ -160,18 +164,43 @@ static func set_language(language: String) -> bool:
 	if not available_languages().has(language):
 		return false
 	_localized_texts = {}
+	_own_texts = {}
 	if language != "en":
-		var data: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/locales/%s/texts.json" % language))
-		if not data is Dictionary:
+		var builtin_path := "res://locales/%s.json" % language
+		if FileAccess.file_exists(builtin_path):
+			var bdata: Variant = JSON.parse_string(FileAccess.get_file_as_string(builtin_path))
+			if bdata is Dictionary:
+				var btexts: Variant = bdata.get("texts")
+				if btexts is Dictionary:
+					_localized_texts.merge(btexts, true)
+				var bown: Variant = bdata.get("_own")
+				if bown is Dictionary:
+					_own_texts.merge(bown, true)
+		var legacy_path := "res://data/texts_%s.json" % language
+		if FileAccess.file_exists(legacy_path):
+			var ldata: Variant = JSON.parse_string(FileAccess.get_file_as_string(legacy_path))
+			if ldata is Dictionary:
+				_localized_texts.merge(ldata, true)
+		var custom_path := "res://data/locales/%s/texts.json" % language
+		if FileAccess.file_exists(custom_path):
+			var cdata: Variant = JSON.parse_string(FileAccess.get_file_as_string(custom_path))
+			if cdata is Dictionary:
+				_localized_texts.merge(cdata, true)
+		if _localized_texts.is_empty():
 			return false
-		_localized_texts = data
 	_language = language
 	return true
 
 
 ## Port-owned labels, as opposed to text imported from the original.
-static func own(english: String, german: String) -> String:
-	return german if _language == "de" else english
+static func own(english: String, german := "") -> String:
+	if _language == "en":
+		return english
+	if _language == "de" and not german.is_empty():
+		return german
+	if _own_texts.has(english):
+		return str(_own_texts[english])
+	return english
 
 
 static func _without_prefix(value: String) -> String:

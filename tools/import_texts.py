@@ -96,11 +96,30 @@ def extract(image: bytes, image_base: int) -> tuple[dict[str, str], dict[str, st
     return texts, taunts
 
 
+def detect_tab_locale(texts: dict[str, str]) -> str | None:
+    sample = " ".join(texts.get(k, "") for k in ("M374", "M375", "M388", "T366", "T403", "T525")).lower()
+    if not sample.strip():
+        return None
+    markers = {
+        "de": ("einzelspieler", "turnier", "beenden", "bist du sicher", "sind sie sicher", "traktion", "fahrzeug"),
+        "fr": ("un joueur", "tournoi", "quitter", "etes-vous", "êtes-vous", "selectionner", "sélectionner", "traction"),
+        "es": ("un jugador", "torneo", "salir", "seguro", "traccion", "tracción", "vehiculo", "vehículo"),
+        "it": ("giocatore singolo", "torneo", "esci", "sei sicuro", "sicuro", "trazione", "veicolo"),
+    }
+    best_lang, best_hits = None, 0
+    for lang, words in markers.items():
+        hits = sum(1 for w in words if w in sample)
+        if hits > best_hits:
+            best_lang, best_hits = lang, hits
+    return best_lang if best_hits >= 1 else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--tab", type=Path)
-    parser.add_argument("--locale", choices=["en", "de"])
+    parser.add_argument("--locale", choices=["en", "de", "fr", "es", "it"])
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     pe = pefile.PE(str(args.exe))
     texts, taunts = extract(pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase)
@@ -110,7 +129,7 @@ def main():
         for alias, source_key in taunts.items():
             if source_key in translated:
                 texts[alias] = translated[source_key]
-    dst = DATA / "texts.json" if not args.locale else DATA / "locales" / args.locale / "texts.json"
+    dst = args.out or (DATA / "texts.json" if not args.locale else DATA / "locales" / args.locale / "texts.json")
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(json.dumps(texts, ensure_ascii=False, indent=0, sort_keys=True), encoding="utf-8")
     print(len(texts), "text keys ->", dst)

@@ -10,7 +10,7 @@ The 22 kHz set is taken (the original's hi-res option), 11 kHz where a wav only 
 
 Usage: venv/Scripts/python -I import_sounds.py "<game folder>"
 """
-import json, os, pathlib, re, shutil, sys
+import argparse, json, os, pathlib, re, shutil, sys
 
 import pefile
 
@@ -20,12 +20,16 @@ HEAD, STOP, SKIP_KEY, PLACEHOLDER, DEFAULT = 0x4b742c, 0x4b3e7c, 0x4b7420, 0x4b7
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("game", type=pathlib.Path)
+    parser.add_argument("--names-only", action="store_true", help="Only write sounds/names.json without copying .wav files")
+    args = parser.parse_args()
     if str(TOOLS) not in sys.path:
         sys.path.insert(0, str(TOOLS))
     import exe_compat
-    resolved = exe_compat.resolve_source(pathlib.Path(sys.argv[1]))
+    resolved = exe_compat.resolve_source(args.game)
     if not resolved["supported"]:
-        raise SystemExit(f"Unsupported game directory: {sys.argv[1]} ({resolved})")
+        raise SystemExit(f"Unsupported game directory: {args.game} ({resolved})")
     game = pathlib.Path(resolved["path"])
     pe = pefile.PE(resolved["exe"], fast_load=True)
     img = pe.get_memory_mapped_image()
@@ -61,14 +65,20 @@ def main():
 
     out = DATA / "sounds"
     out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob("*.wav"):
-        old.unlink()
+    if not args.names_only:
+        for old in out.glob("*.wav"):
+            old.unlink()
     files, bank = {}, []
     for n in names:
         if n not in files and n in wavs:
             files[n] = len(files)
-            shutil.copy2(wavs[n], out / ("%d.wav" % files[n]))
+            if not args.names_only:
+                shutil.copy2(wavs[n], out / ("%d.wav" % files[n]))
         bank.append(files.get(n, -1))
+    (out / "names.json").write_text(json.dumps(files, separators=(",", ":")), encoding="utf-8")
+    if args.names_only:
+        print("names", len(files), "->", out / "names.json")
+        return
     (out / "bank.json").write_text(json.dumps(bank, separators=(",", ":")))
     voices = resolve_ids(img, base, cstr, names)
     (out / "voices.json").write_text(json.dumps(voices, separators=(",", ":")))

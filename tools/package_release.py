@@ -20,7 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "swe1r-godot"
 VERSION_FILE = ROOT / "VERSION"
-DEFAULT_VERSION = ("v" + VERSION_FILE.read_text(encoding="utf-8").strip()) if VERSION_FILE.is_file() else "v0.2.2"
+DEFAULT_VERSION = ("v" + VERSION_FILE.read_text(encoding="utf-8").strip()) if VERSION_FILE.is_file() else "v0.2.3"
 
 COMMON_ROOT_FILES = [
     ".gitignore",
@@ -35,6 +35,19 @@ WIN_ROOT_FILES = [
 
 ARCHIVE_REMAP = {
     "tools/build/SWE1R-Godot.exe": "SWE1R-Godot.exe",
+    "engine/editor_data/export_templates/4.7.2.stable/windows_release_x86_64.exe": "engine/SWE1R-Godot-Runtime.exe",
+    "tools/build/packs/game.pck": "engine/game.pck",
+    "tools/build/packs/patcher.pck": "engine/patcher.pck",
+}
+
+WIN_EXTRA_COPIES = {
+    "game/addons/webrtc_native/lib/libwebrtc_native.windows.template_release.x86_64.dll":
+        "engine/libwebrtc_native.windows.template_release.x86_64.dll",
+}
+
+LINUX_EXTRA_COPIES = {
+    "game/addons/webrtc_native/lib/libwebrtc_native.linux.template_release.x86_64.so":
+        "engine/libwebrtc_native.linux.template_release.x86_64.so",
 }
 
 LINUX_ROOT_FILES = [
@@ -44,12 +57,20 @@ LINUX_ROOT_FILES = [
 
 WIN_ENGINE_FILES = [
     "engine/._sc_",
-    "engine/Godot_v4.7.2-stable_win64.exe",
-    "engine/Godot_v4.7.2-stable_win64_console.exe",
+    "engine/editor_data/export_templates/4.7.2.stable/windows_release_x86_64.exe",
+    "tools/build/packs/game.pck",
+    "tools/build/packs/patcher.pck",
+]
+
+LINUX_ENGINE_FILES = [
+    "engine/._sc_",
+    "tools/build/packs/game.pck",
+    "tools/build/packs/patcher.pck",
 ]
 
 PATCHER_FILES = [
     "patcher/project.godot",
+    "patcher/export_presets.cfg",
     "patcher/main.tscn",
     "patcher/main.gd",
     "patcher/main.gd.uid",
@@ -73,7 +94,9 @@ TOOLS_ALLOW = [
     "pc_ui_layout.json",
     "bootstrap.py",
     "build_launchers.py",
+    "build_packs.py",
     "compose_steam_artwork.gd",
+    "fetch_export_templates.py",
     "launcher/swe1r_launcher_win.c",
     "launcher/swe1r_launcher_win.rc",
     "assets/godot_badge.png",
@@ -134,7 +157,7 @@ FORBIDDEN_EXTS = {".sav", ".dat", ".wav", ".mp3", ".ogv", ".import", ".bin", ".7
 
 TEXT_EXTS = {
     ".py", ".gd", ".tscn", ".md", ".sh", ".json", ".js", ".c", ".rc",
-    ".toml", ".txt", ".gdshader", ".gdshaderinc", ".gdextension", ".uid", ".ps1",
+    ".toml", ".txt", ".glsl", ".cfg", ".gdshader", ".gdshaderinc", ".gdextension", ".uid", ".ps1",
 }
 TEXT_NAMES = {"project.godot", ".gitignore", "LICENSE", "VERSION", "SWE1R-Godot"}
 PRIVACY_NEEDLES_HEX = ("616c6578616e646572", "616c657868", "6869727468", "676d61696c")
@@ -163,11 +186,13 @@ def is_allowed_webrtc(rel: str, target_os: str) -> bool:
 
 def collect_files(target_os: str) -> list[Path]:
     out: list[Path] = []
-    root_list = list(COMMON_ROOT_FILES) + (WIN_ROOT_FILES + WIN_ENGINE_FILES if target_os == "windows" else LINUX_ROOT_FILES)
+    root_list = list(COMMON_ROOT_FILES) + (WIN_ROOT_FILES + WIN_ENGINE_FILES if target_os == "windows" else LINUX_ROOT_FILES + LINUX_ENGINE_FILES)
     for rel in root_list + PATCHER_FILES + SERVER_FILES:
         out.append(require_file(rel))
 
     out.append(require_file("game/project.godot"))
+    out.append(require_file("game/export_presets.cfg"))
+    out.append(require_file("game/icon.png"))
     for sub in ["game/scenes", "game/scripts", "game/shaders", "game/locales", "game/addons/webrtc_native"]:
         base = ROOT / sub
         for path in sorted(base.rglob("*")):
@@ -188,15 +213,16 @@ def collect_files(target_os: str) -> list[Path]:
 
 def validate_entry(path: Path, target_os: str) -> None:
     rel = path.relative_to(ROOT).as_posix()
-    parts = set(Path(rel).parts)
+    arc_rel = ARCHIVE_REMAP.get(rel, rel)
+    parts = set(Path(arc_rel).parts)
     bad = parts & FORBIDDEN_PARTS
     if bad:
-        raise ValueError(f"Forbidden directory component {bad} in {rel}")
+        raise ValueError(f"Forbidden directory component {bad} in {arc_rel}")
     ext = path.suffix.lower()
     if ext in FORBIDDEN_EXTS:
-        raise ValueError(f"Forbidden file extension {ext} in {rel}")
-    if ext == ".exe" and not (target_os == "windows" and rel in (WIN_ENGINE_FILES + WIN_ROOT_FILES)):
-        raise ValueError(f"Unexpected executable in {target_os} package: {rel}")
+        raise ValueError(f"Forbidden file extension {ext} in {arc_rel}")
+    if ext == ".exe" and not (target_os == "windows" and arc_rel in ("SWE1R-Godot.exe", "engine/SWE1R-Godot-Runtime.exe")):
+        raise ValueError(f"Unexpected executable in {target_os} package: {arc_rel}")
     if ext in TEXT_EXTS or path.name in TEXT_NAMES:
         text = path.read_text(encoding="utf-8", errors="strict")
         m = PRIVACY_RE.search(text)
@@ -210,13 +236,19 @@ def build_zip(output: Path) -> dict:
         validate_entry(p, "windows")
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(output.suffix + ".part")
+    count = 0
     with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in paths:
             rel = p.relative_to(ROOT).as_posix()
             arc_rel = ARCHIVE_REMAP.get(rel, rel)
             zf.write(p, f"{TOP}/{arc_rel}")
+            count += 1
+            extra_rel = WIN_EXTRA_COPIES.get(rel)
+            if extra_rel:
+                zf.write(p, f"{TOP}/{extra_rel}")
+                count += 1
     tmp.replace(output)
-    return {"output": str(output), "files": len(paths), "bytes": output.stat().st_size}
+    return {"output": str(output), "files": count, "bytes": output.stat().st_size}
 
 
 def build_linux_tarball(output: Path) -> dict:
@@ -226,25 +258,31 @@ def build_linux_tarball(output: Path) -> dict:
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(output.suffix + ".part")
     manifest: dict[str, str] = {}
+    count = 0
     with tarfile.open(tmp, "w:gz", format=tarfile.PAX_FORMAT) as tar:
         for p in paths:
             rel = p.relative_to(ROOT).as_posix()
+            arc_rel = ARCHIVE_REMAP.get(rel, rel)
             data = p.read_bytes()
             is_exec = (p.name == "SWE1R-Godot") or (p.suffix == ".sh")
             if is_exec:
                 data = data.replace(b"\r\n", b"\n")
-            entry = tarfile.TarInfo(f"{TOP}/{rel}")
-            entry.size = len(data)
-            entry.mode = 0o755 if is_exec else 0o644
-            tar.addfile(entry, io.BytesIO(data))
-            manifest[rel] = hashlib.sha256(data).hexdigest()
+            for target_rel in (arc_rel, LINUX_EXTRA_COPIES.get(rel)):
+                if not target_rel:
+                    continue
+                entry = tarfile.TarInfo(f"{TOP}/{target_rel}")
+                entry.size = len(data)
+                entry.mode = 0o755 if is_exec else 0o644
+                tar.addfile(entry, io.BytesIO(data))
+                manifest[target_rel] = hashlib.sha256(data).hexdigest()
+                count += 1
         mf_bytes = json.dumps({"format": 2, "original_game_assets": False, "sha256": manifest}, indent=2).encode("utf-8")
         mf_entry = tarfile.TarInfo(f"{TOP}/installer-manifest.json")
         mf_entry.size = len(mf_bytes)
         mf_entry.mode = 0o644
         tar.addfile(mf_entry, io.BytesIO(mf_bytes))
     tmp.replace(output)
-    return {"output": str(output), "files": len(paths), "bytes": output.stat().st_size}
+    return {"output": str(output), "files": count, "bytes": output.stat().st_size}
 
 
 def main() -> int:

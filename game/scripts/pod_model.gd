@@ -1504,8 +1504,8 @@ func _init() -> void:
 
 ## Builds the pod of pilot i (index into PodStats.all() and GameState.pods).
 func setup(i: int) -> void:
-	if _pods.is_empty() and FileAccess.file_exists("res://data/pod_data.json"):
-		_pods = JSON.parse_string(FileAccess.get_file_as_string("res://data/pod_data.json"))
+	if _pods.is_empty() and FileAccess.file_exists(DataPaths.path("pod_data.json")):
+		_pods = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("pod_data.json")))
 	var pd: Dictionary = _pods[i] if i >= 0 and i < _pods.size() else {}
 	_row = i
 	_pilot = int(pd.get("base", i))
@@ -3962,7 +3962,7 @@ func _spawn_crash(at: Vector3, life: float, s: float, crash_vel := Vector3.ZERO)
 ## rendering a real 3D volumetric explosion fireball + black mushroom smoke + flash light.
 func spawn_fireball(at: Vector3, scale_val: float, slot := -1, crash_vel := Vector3.ZERO) -> void:
 	if _fireball == null:
-		if not FileAccess.file_exists("res://data/models/318.json"):
+		if not FileAccess.file_exists(DataPaths.path("models/318.json")):
 			return
 		_fireball = _load(318)
 		if _fireball == null:
@@ -4108,8 +4108,8 @@ func _add_eye(cockpit: Node3D, puppet: int) -> void:
 	# the pilot figure: textures from the pilot's own puppet model (pod_data 'puppet') or part59
 	var skin := []
 	var skin_ids := {}
-	if FileAccess.file_exists("res://data/models/%d.json" % puppet):
-		var info = JSON.parse_string(FileAccess.get_file_as_string("res://data/models/%d.json" % puppet))
+	if FileAccess.file_exists(DataPaths.path("models/%d.json" % puppet)):
+		var info = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("models/%d.json" % puppet)))
 		for mi: Dictionary in info.materials:
 			var tid := int(mi.get("tex", -1))
 			if tid >= 0:
@@ -4955,9 +4955,10 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	var lag_frames := maxi(roundi(5.0 / maxf(dt * Pod.FRAME_RATE, 0.1)), 1) + 1
 	while _lag.size() > lag_frames:
 		_lag.pop_front()
+	var calm_ego := _ego_hidden_active and Controls.cockpit_comfort
 	var b := _lag[0]
 	var mix := Basis(b.x * 0.25 + cur.x * 0.75, b.y * 0.25 + cur.y * 0.75, b.z * 0.25 + cur.z * 0.75).orthonormalized() \
-			if _ego_hidden_active else Basis(b.x + cur.x * 0.2, b.y + cur.y * 0.2, b.z + cur.z * 0.2).orthonormalized()
+			if calm_ego else Basis(b.x + cur.x * 0.2, b.y + cur.y * 0.2, b.z + cur.z * 0.2).orthonormalized()
 	var r := cur.inverse() * mix
 	_d[2] = Transform3D(r, _pivots[2] - r * _pivots[2]) * _d[2]
 	var rel := cur * _pivots[2]
@@ -4981,11 +4982,15 @@ func _cockpit(pod: Pod, dt: float) -> void:
 	var off := cur.inverse() * (_spring_pos - cur * _pivots[2])
 	_d[2].origin += off.limit_length(_slack * Pod.UNIT)
 	var p := clampf(-2.0 * (_spring_vel / Pod.UNIT).dot(grav_dir), -50.0, 50.0)
-	if _ego_hidden_active:
+	if calm_ego:
 		p = clampf(p * 0.15, -4.5, 4.5)
+	elif _ego_hidden_active:
+		p = clampf(p * 0.35, -10.0, 10.0)
 	_turn(2, Vector3.RIGHT, p)
-	if _ego_hidden_active:
+	if calm_ego:
 		_turn(2, Vector3.BACK, (_tilt_target + _tilt_rest) * 0.75)
+	elif _ego_hidden_active:
+		_turn(2, Vector3.BACK, (_tilt_target + _tilt_rest) * 0.55)
 	# 0x47143c: the slower the pod, the further the cockpit sinks toward the ground under the
 	# pod's centre (shadow point 0, pod+0x12c8; −100000 without ground): t = 1 − speed·0.005,
 	# 0.5·clamp(Δz·t², ±12) units, kept in pod+0x19b4 for the camera height.

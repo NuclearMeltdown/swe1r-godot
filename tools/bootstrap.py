@@ -66,6 +66,10 @@ def ensure_webrtc(root: Path = ROOT, force: bool = False) -> bool:
         for item in extracted_addon.iterdir():
             if item.is_file() and (item.name.startswith("LICENSE") or item.suffix.startswith(".gdextension")):
                 shutil.copy2(item, addon_dir / item.name)
+    if sentinel.is_file():
+        eng_dir = root / "engine"
+        eng_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sentinel, eng_dir / sentinel.name)
     print("WebRTC native extension ready.", flush=True)
     return True
 

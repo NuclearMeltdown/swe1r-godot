@@ -117,7 +117,7 @@ func _ready() -> void:
 	sh.code = SHADER.replace("BLEND", "blend_add" if velocity.y > 100.0 else "blend_mix")
 	_mat = ShaderMaterial.new()
 	_mat.shader = sh
-	var tex: Texture2D = load("res://data/sprites/109.png") if ResourceLoader.exists("res://data/sprites/109.png") else null
+	var tex: Texture2D = Ui320.texture(109)
 	_mat.set_shader_parameter("sprite", tex)
 	material_override = _mat
 	if camera:

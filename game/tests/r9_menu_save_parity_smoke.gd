@@ -172,6 +172,22 @@ func _ready() -> void:
 	await get_tree().process_frame
 	_check(h.pc._hl.has(99915), "Class 15 focusable button with HL_LARGE must populate _hl highlight sprites")
 
+	# 8. Mismatched stale name_raw in slot0 or JSON must never leak into .sav or create phantom profiles.
+	var stale_raw := [95, 95, 82, 57, 95, 80, 72, 65, 78, 84, 79, 77, 95, 95]
+	while stale_raw.size() < 32:
+		stale_raw.append(0)
+	GameState.save_profiles[0]["name_raw"] = stale_raw
+	_check(GameState.load_profile("__r9_test_a"), "load_profile __r9_test_a must succeed over stale slot0 name_raw")
+	_check(not GameState.save_profiles[0].has("name_raw") and not GameState.profile_meta.has("name_raw"),
+			"load_profile must strip mismatched stale name_raw from slot0 and profile_meta")
+	GameState.save_game()
+	var sav_b := GameState._read_binary(GameState._sav_path("__r9_test_a"), GameState.SAVE_PROFILE)
+	_check(not sav_b.is_empty() and GameState._read_profile(sav_b, 0).name == "__r9_test_a",
+			"saved .sav must store the real profile name, never stale name_raw")
+	var names_now := GameState.profile_names()
+	_check(names_now.has("__r9_test_a") and not names_now.has("__R9_PHANTOM__"),
+			"profile_names must never surface phantom mismatched .sav names (got %s)" % str(names_now))
+
 	# Restore Hangar + Audio + user:// saves + GameState cleanly before exiting.
 	h.free()
 	for p: AudioStreamPlayer in Sfx._players:

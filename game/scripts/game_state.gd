@@ -60,7 +60,7 @@ var circuit := 0
 var track := 0                 # index into hangar.json tracks (= data/tracks/NN)
 var laps := 3
 var racers := 12
-var ai_speed := 1              # 0 slow, 1 average, 2 fast
+var ai_speed := 1              # 0 slow, 1 average, 2 fast, 3 master
 var mirror := false
 var winnings := 1              # 1 fair, 2 skilled, 3 winner takes all
 var hardcore := false          # own addition: tournament races without respawn, for a bigger purse
@@ -105,9 +105,9 @@ var pods: Array
 func _ready() -> void:
 	if not preload("res://scripts/start.gd").data_ready():
 		return   # the start scene asks for the setup
-	hangar = _json("res://data/hangar.json")
-	upgrades = _json("res://data/upgrades.json")
-	pods = _json("res://data/pod_data.json")
+	hangar = _json(DataPaths.path("hangar.json"))
+	upgrades = _json(DataPaths.path("upgrades.json"))
+	pods = _json(DataPaths.path("pod_data.json"))
 	for t in 25:
 		for m in 2:
 			# swrRace_InitDefaultGameData: empty record names are 32x 'A', not an empty string.
@@ -132,6 +132,11 @@ func _ready() -> void:
 
 static func _json(path: String) -> Variant:
 	return JSON.parse_string(FileAccess.get_file_as_string(path))
+
+
+## Text key for the AI speed tier (0..3); master uses its own key T683.
+func ai_speed_key(idx: int) -> String:
+	return "T683" if idx >= 3 else "T%d" % (219 + clampi(idx, 0, 2))
 
 
 ## swrRace_CheatUnlockAll.
@@ -474,10 +479,11 @@ func parts_value() -> int:
 
 ## An opponent's upgrade levels (docs/ki.md): a budget close to the player's parts value, spent
 ## level by level on categories drawn by its own random preferences, parts always new.
-func ai_levels(rng: RandomNumberGenerator) -> PackedByteArray:
+func ai_levels(rng: RandomNumberGenerator, pacer := false) -> PackedByteArray:
 	var lv := PackedByteArray([0, 0, 0, 0, 0, 0, 0])
-	var lo := 0.90 if ai_speed >= 2 else 0.85
-	var left := int(parts_value() * rng.randf_range(lo, 1.15))
+	var lo := 1.00 if pacer else (0.90 if ((not tournament and ai_speed >= 2) or (tournament and circuit >= 2)) else 0.85)
+	var hi := 1.18 if pacer else 1.15
+	var left := int(parts_value() * rng.randf_range(lo, hi))
 	var like := PackedFloat32Array()
 	for cat in 7:
 		like.append(rng.randf() ** 2)
@@ -780,6 +786,8 @@ func _global_profile_slots(active: Dictionary) -> Array:
 			slot.merge(active, true)
 			if not active.get("infinite_money", false):
 				slot.erase("infinite_money")
+			if not _name_raw_matches(str(slot.get("name", "")), slot.get("name_raw")):
+				slot.erase("name_raw")
 		out.append(slot)
 	# swrRace_SaveCurrentProfile: linkedToSave mirrors the working profile into saveSlot first,
 	# then copies it to slot 0 unconditionally.
@@ -788,6 +796,10 @@ func _global_profile_slots(active: Dictionary) -> Array:
 		if target >= 0 and target < 4 and target != 0:
 			var mirrored: Dictionary = (out[target] as Dictionary).duplicate(true)
 			mirrored.merge(active, true)
+			if not active.get("infinite_money", false):
+				mirrored.erase("infinite_money")
+			if not _name_raw_matches(str(mirrored.get("name", "")), mirrored.get("name_raw")):
+				mirrored.erase("name_raw")
 			out[target] = mirrored
 	return out
 
@@ -861,15 +873,30 @@ static func _profile_slot_defaults(slot: int) -> Dictionary:
 			unk3c = 0, unk4f = 0}
 
 
+## True only when a preserved 32-byte native name_raw array actually decodes to `name`.
+static func _name_raw_matches(name: String, raw: Variant) -> bool:
+	if not raw is Array or (raw as Array).is_empty():
+		return false
+	var bytes := PackedByteArray()
+	var arr: Array = raw
+	for i in mini(arr.size(), 32):
+		var v := int(arr[i]) & 0xff
+		if v == 0:
+			break
+		bytes.append(v)
+	return bytes.get_string_from_utf8() == name
+
+
 ## swrSaveProfile is 0x50 bytes (types.h): name[32], linkedToSave, pilotId, track masks,
 ## circuitsCompleted, beatTrackPlace[4], pilotsUnlocked, truguts, pit droids, upgrades.
 static func _write_profile(b: PackedByteArray, o: int, d: Dictionary) -> void:
-	if d.has("name_raw") and d["name_raw"] is Array:
+	var nm := str(d.get("name", ""))
+	if d.has("name_raw") and _name_raw_matches(nm, d["name_raw"]):
 		var raw: Array = d["name_raw"]
 		for i in mini(raw.size(), 32):
 			b[o + i] = int(raw[i]) & 0xff
 	else:
-		_put_name(b, o, str(d.get("name", "")))
+		_put_name(b, o, nm)
 	_put_u8(b, o + 0x20, int(d.get("unk20", 0)))
 	_put_u8(b, o + 0x21, int(d.get("linked", d.get("linked_to_save", 1))))
 	_put_u8(b, o + 0x22, int(d.get("save_slot", 0)))
@@ -1061,6 +1088,8 @@ func _apply_profile_dict(d: Dictionary, fallback_name := "") -> void:
 	profile_meta = {}
 	for k in ["name_raw", "unk20", "linked", "save_slot", "unk23", "unk29", "unk32", "unk3c", "unk4f"]:
 		if d.has(k):
+			if k == "name_raw" and not _name_raw_matches(player_name, d[k]):
+				continue
 			profile_meta[k] = d[k]
 	# swrRace_LoadProfile 0x421850 clears unk3c after copying the profile into saveData.profiles[0].
 	profile_meta["unk3c"] = 0
@@ -1092,7 +1121,8 @@ func load_global() -> void:
 	if not save_profiles.is_empty() and save_profiles[0] is Dictionary:
 		var slot0_name := str(save_profiles[0].get("name", ""))
 		if slot0_name != "" and profile_exists(slot0_name):
-			_apply_profile_dict(save_profiles[0], slot0_name)
+			if not load_profile(slot0_name):
+				_apply_profile_dict(save_profiles[0], slot0_name)
 
 
 ## Saved player names, sorted (swrConfig_RefreshPlayerListMenu lists the .sav files).
@@ -1100,16 +1130,23 @@ func profile_names() -> PackedStringArray:
 	var out := PackedStringArray()
 	if not DirAccess.dir_exists_absolute(PROFILES):
 		return out
-	for f in DirAccess.get_files_at(PROFILES):
+	var files := DirAccess.get_files_at(PROFILES)
+	var json_stems := {}
+	for f in files:
 		if f.ends_with(".json"):
 			var d = _json(PROFILES + f)
 			if d is Dictionary and d.get("name", "") != "":
-				out.append(d.name)
-		elif f.ends_with(".sav"):
+				json_stems[f.get_basename().to_lower()] = true
+				if not out.has(d.name):
+					out.append(d.name)
+	for f in files:
+		if f.ends_with(".sav"):
+			if json_stems.has(f.get_basename().to_lower()):
+				continue
 			var b := _read_binary(PROFILES + f, SAVE_PROFILE)
 			if not b.is_empty():
 				var n := str(_read_profile(b, 0).name)
-				if n != "" and not out.has(n):
+				if n != "" and not out.has(n) and profile_exists(n):
 					out.append(n)
 	out.sort()
 	return out
@@ -1135,6 +1172,8 @@ func load_profile(n: String) -> bool:
 	slot0.merge(d, true)
 	if not d.get("infinite_money", false):
 		slot0.erase("infinite_money")
+	if not _name_raw_matches(str(slot0.get("name", "")), slot0.get("name_raw")):
+		slot0.erase("name_raw")
 	slot0["unk3c"] = 0
 	planet_movies_seen = 0
 	save_profiles[0] = slot0

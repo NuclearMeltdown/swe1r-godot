@@ -8,7 +8,7 @@ const REQUIRED := ["hangar.json", "upgrades.json", "pod_data.json", "racers.json
 
 static func data_ready() -> bool:
 	for f in REQUIRED:
-		if not FileAccess.file_exists("res://data/" + f):
+		if not FileAccess.file_exists(DataPaths.path(f)):
 			return false
 	return true
 

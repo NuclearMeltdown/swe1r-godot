@@ -42,6 +42,8 @@ var _hold := 0.0
 var _blink := 0.0                      # falls 1.5/s and wraps, drives every blinking colour
 var _phase := false                    # engineStatus bit 2, flips every frame
 var _repair_t := 0.0                   # how long Repair was held with nothing to repair
+var _spec_arrow_alpha := 0.0
+var _spec_arrow_dir := 1.0
 var _seg_col: Array[Color] = []
 var _out_col: Array[Color] = [Color(), Color()]
 var _texts: Array = []                 # [text, y, colour]
@@ -82,6 +84,9 @@ func _ready() -> void:
 		_ui.tga_slots[0xa4 + k] = Ui320.texture(92 + k)
 	for stage in range(1, 4):
 		_ui.tga_slots[0xa0 + stage] = Ui320.texture(18 + stage) # original countdown glyphs
+	for pair in [[0xaa, 83], [0xab, 85], [0xac, 82], [0xad, 83], [0xae, 85], [0xaf, 82], [0xb0, 84]]:
+		_ui.tga_slots[pair[0]] = Ui320.texture(pair[1])
+		_ui.screen_space_slots[pair[0]] = true
 	for i in Scenery.sun_positions.size():
 		_sun_visibility.append(0.0)
 		_ui.screen_space_slots[SUN_SLOT + i] = true
@@ -106,6 +111,10 @@ func _process(dt: float) -> void:
 		hud_mode = (hud_mode + 1) % 6
 	if not paused:
 		_odd = not _odd
+		_spec_arrow_alpha += _spec_arrow_dir * 838.2 * step
+		if _spec_arrow_alpha >= 254.0 or _spec_arrow_alpha <= 0.0:
+			_spec_arrow_alpha = clampf(_spec_arrow_alpha, 0.0, 254.0)
+			_spec_arrow_dir = -_spec_arrow_dir
 	_mma = clampf(_mma + (2.0 if hud_mode in [MAP_FAR, MAP_NEAR, MAP_FULL] else -2.0) * step, 0.0, 1.0)
 	_sun_and_lensflare(step)
 	# UpdatePlayerHUD 0x462b20: once the own pod is through, the end panel replaces frame,
@@ -128,7 +137,60 @@ func _process(dt: float) -> void:
 		_draw_engine()
 	if not _draw_countdown() and race.banner != "":
 		_ui.text(160, 100, "~f6~c~s" + race.banner, Color.WHITE)
+	_draw_elim_feed()
+	_draw_spectator_bar()
 	_draw_online_ping()
+
+
+func _draw_elim_feed() -> void:
+	if not GameState.hardcore or race == null or race.elim_feed.is_empty():
+		return
+	var feed_x := 30.0 if hud_mode == PROGRESS_RING else 16.0
+	for i in race.elim_feed.size():
+		var ev: Dictionary = race.elim_feed[i]
+		var a := clampf(float(ev.get("t", 0.0)) / 0.8, 0.0, 1.0)
+		var killer := String(ev.get("killer", ""))
+		var victim := String(ev.get("victim", ""))
+		var cause := String(ev.get("cause", "crash"))
+		var line := ""
+		var col := Color(1.0, 0.36, 0.32, a)
+		match cause:
+			"flame":
+				line = Ui320.own("%s FLAME KO: %s", "%s FLAMMEN-KO: %s") % [killer, victim]
+				col = Color(1.0, 0.55, 0.18, a)
+			"takedown":
+				line = Ui320.own("%s TAKEDOWN: %s", "%s TAKEDOWN: %s") % [killer, victim]
+				col = Color(1.0, 0.86, 0.30, a)
+			"engine":
+				line = Ui320.own("%s ENGINE BLOWN", "%s MOTOR EXPLODIERT") % victim
+				col = Color(1.0, 0.45, 0.25, a)
+			_:
+				line = Ui320.own("%s CRASHED", "%s ABGESTÜRZT") % victim
+		_ui.text(feed_x, 62.0 + float(i) * 10.0, "~f4~s" + line, col)
+
+
+func _draw_spectator_bar() -> void:
+	if race == null or not race.is_spectating():
+		return
+	var e := race.watched_entry()
+	var cx := _ui.anchor_x(160.0)
+	var y := 215.0
+	_ui.text(160, 194, "~f4~c~s" + Ui320.own("SPECTATING", "ZUSCHAUER"), Color8(120, 240, 255))
+	_ui.text(160, 203, "~f4~c~s" + Race._entry_short_name(e), Color8(0, 255, 0))
+	var line_col := Color8(163, 190, 17, 210)
+	_ui.sprite(0xb0, cx - 56.0, y - 3.5, 112.0 / 3.0, 0.55, line_col)
+	if race.alive_spectate_targets().size() > 1:
+		var arrow_col := Color8(163, 190, 17, 245)
+		var tip_col := Color(Color8(50, 255, 255), _spec_arrow_alpha / 255.0)
+		var sc := 0.55
+		_ui.sprite(0xae, cx - 72.0, y - 9.0, sc, sc, arrow_col, Ui320.MIRROR_X)
+		_ui.sprite(0xad, cx - 69.0, y - 5.0, sc, sc, tip_col, Ui320.MIRROR_X)
+		_ui.sprite(0xab, cx + 56.0, y - 9.0, sc, sc, arrow_col)
+		_ui.sprite(0xaa, cx + 59.0, y - 5.0, sc, sc, tip_col)
+		if race.spectate_flash_dir < 0 or Input.is_action_pressed("ui_left"):
+			_ui.sprite(0xaf, cx - 76.0, y - 11.5, sc, sc, arrow_col, Ui320.MIRROR_X)
+		if race.spectate_flash_dir > 0 or Input.is_action_pressed("ui_right"):
+			_ui.sprite(0xac, cx + 37.5, y - 11.5, sc, sc, arrow_col)
 
 
 func _draw_online_ping() -> void:
@@ -321,7 +383,7 @@ func _end_stats() -> void:
 ## Speed, time panel (lap popup or total), lap and place, 0x460950.
 func _texts_top() -> void:
 	_ui.text(254, 190, "~f2~c~s%d" % roundi(maxf(pod.speed_kmh(), 0.0)), Color8(0, 195, 254, 254))
-	var e: Race.Entry = race.player
+	var e: Race.Entry = race.watched_entry()
 	var ring := hud_mode == PROGRESS_RING
 	var x := 240.0 if ring else 160.0
 	var y := 30.0 if ring else 23.0
@@ -349,7 +411,7 @@ func _texts_top() -> void:
 	_ui.text(lx, y, "~f3~c~s%d/%d" % [mini(e.lap + 1, race.laps), race.laps], WHITE_190)
 	_ui.text(lx, y + 17.0, Ui320.t(424), WHITE_190)
 	if not ring and race.entries.size() > 1:
-		_ui.text(278, y, "~f3~c~s%d/%d" % [race.place(), race.entries.size()], WHITE_190)
+		_ui.text(278, y, "~f3~c~s%d/%d" % [race.entry_place(e), race.alive_count()], WHITE_190)
 		_ui.text(278, y + 17.0, Ui320.t(426), WHITE_190)
 
 
@@ -592,7 +654,8 @@ func _gap_bar() -> void:
 	if race.entries.size() <= 1 or length <= 0.0:
 		return
 	var st := race.standings()
-	var mine := _lap_share(race.player)
+	var watched := race.watched_entry()
+	var mine := _lap_share(watched)
 	for i in race.entries.size():
 		var e: Race.Entry = race.entries[i]
 		if not _icon(i, e):
@@ -605,7 +668,7 @@ func _gap_bar() -> void:
 		var y := d * length / 45.0 + 119.0
 		if y > 164.0 or y < 74.0:
 			continue
-		var me := e == race.player
+		var me := e == watched
 		if me:
 			_ui.sprite(0x2b + i, 274, int(y - 1.0), 0.75, 0.75, Color8(255, 255, 255, 220))
 		else:
@@ -635,7 +698,7 @@ func _ring() -> void:
 			y = 215.0
 		_ui.sprite(0x2b + i, int(x), int(y), 1, 1, Color.WHITE)
 		if race.entries.size() > 1:
-			if e == race.player:
+			if e == race.watched_entry():
 				_ui.text(int(x - 1.0), int(y - 3.0), "~f3~o%d" % (st.find(e) + 1), Color(1, 1, 0))
 			else:
 				_ui.text(int(x), int(y), "~f4~o%d" % (st.find(e) + 1), Color.WHITE)
@@ -665,6 +728,8 @@ func _map_dot(d: Vector2, dir: Vector2, glyph: String, colour: Color, clip: bool
 
 
 func _needs_attention() -> bool:
+	if race != null and race.is_spectating() and not pod.dead:
+		return true
 	if pod.invincible or pod.exploding or pod.vibration > 0.0 or pod.heat < 50.0 or pod.repair_held:
 		return true
 	for i in 6:

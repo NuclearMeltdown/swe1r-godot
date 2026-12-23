@@ -63,7 +63,7 @@ func _init() -> void:
 
 
 static func has_hd_ui() -> bool:
-	for dir: String in ["res://data/hd/fonts", "res://data/hd/sprites", "res://data/hd/ui_images"]:
+	for dir: String in [DataPaths.path("hd/fonts"), DataPaths.path("hd/sprites"), DataPaths.path("hd/ui_images")]:
 		if not DirAccess.dir_exists_absolute(dir):
 			continue
 		for f: String in DirAccess.get_files_at(dir):
@@ -84,9 +84,9 @@ static func _load_fonts() -> void:
 	_font_tex.clear()
 	_font_scale.clear()
 	for f in _fonts.fonts.size():
-		var hd_path := "res://data/hd/fonts/font%d.png" % f
+		var hd_path := DataPaths.path("hd/fonts/font%d.png" % f)
 		var is_hd := use_hd_ui and FileAccess.file_exists(hd_path)
-		var tex := _png(hd_path if is_hd else "res://data/fonts/font%d.png" % f, is_hd)
+		var tex := _png(hd_path if is_hd else DataPaths.path("fonts/font%d.png" % f), is_hd)
 		_font_tex.append(tex)
 		var pages := maxi(int(_fonts.fonts[f].get("pages", 1)), 1)
 		_font_scale.append(Vector2(tex.get_width() / 64.0, tex.get_height() / (128.0 * float(pages)))
@@ -96,22 +96,31 @@ static func _load_fonts() -> void:
 static func _load_static() -> void:
 	if not _fonts.is_empty():
 		return
-	_fonts = JSON.parse_string(FileAccess.get_file_as_string("res://data/fonts/fonts.json"))
+	_fonts = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("fonts/fonts.json")))
 	_load_fonts()
 	_load_texts()
-	var slots = JSON.parse_string(FileAccess.get_file_as_string("res://data/sprite_slots.json"))
+	var slots = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("sprite_slots.json")))
 	for k: String in slots:
 		_slots[int(k)] = int(slots[k].tex) if slots[k].tex != null else -1
 	_slot_default = _slots.duplicate()
 
 
+const PORT_TEXTS_EN := {
+	"T683": "~f4~sMaster",
+}
+
+
 static func _load_texts() -> void:
-	if not _texts.is_empty() or not FileAccess.file_exists("res://data/texts.json"):
+	var tp := DataPaths.path("texts.json")
+	if not _texts.is_empty() or not FileAccess.file_exists(tp):
 		return
-	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/texts.json"))
+	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(tp))
 	if not data is Dictionary:
 		return
 	_texts = data
+	for pk: String in PORT_TEXTS_EN:
+		if not _texts.has(pk):
+			_texts[pk] = PORT_TEXTS_EN[pk]
 	for key: String in _texts:
 		var value: String = _texts[key]
 		_raw_keys[value] = key
@@ -154,7 +163,7 @@ static func available_languages() -> PackedStringArray:
 	var languages := PackedStringArray(["en"])
 	for lang: String in ["de", "fr", "es", "it"]:
 		if FileAccess.file_exists("res://locales/%s.json" % lang) \
-				or FileAccess.file_exists("res://data/locales/%s/texts.json" % lang):
+				or FileAccess.file_exists(DataPaths.path("locales/%s/texts.json" % lang)):
 			languages.append(lang)
 	return languages
 
@@ -176,12 +185,12 @@ static func set_language(language: String) -> bool:
 				var bown: Variant = bdata.get("_own")
 				if bown is Dictionary:
 					_own_texts.merge(bown, true)
-		var legacy_path := "res://data/texts_%s.json" % language
+		var legacy_path := DataPaths.path("texts_%s.json" % language)
 		if FileAccess.file_exists(legacy_path):
 			var ldata: Variant = JSON.parse_string(FileAccess.get_file_as_string(legacy_path))
 			if ldata is Dictionary:
 				_localized_texts.merge(ldata, true)
-		var custom_path := "res://data/locales/%s/texts.json" % language
+		var custom_path := DataPaths.path("locales/%s/texts.json" % language)
 		if FileAccess.file_exists(custom_path):
 			var cdata: Variant = JSON.parse_string(FileAccess.get_file_as_string(custom_path))
 			if cdata is Dictionary:
@@ -233,8 +242,8 @@ static func sprite_texture(slot: int) -> Texture2D:
 ## Sprite texture `tex` itself, past the slot table.
 static func texture(tex: int) -> Texture2D:
 	if not _sprite_tex.has(tex):
-		var hd_path := "res://data/hd/sprites/%03d.png" % tex
-		var stock_path := "res://data/sprites/%03d.png" % tex
+		var hd_path := DataPaths.path("hd/sprites/%03d.png" % tex)
+		var stock_path := DataPaths.path("sprites/%03d.png" % tex)
 		if use_hd_ui and FileAccess.file_exists(hd_path):
 			var t := _png(hd_path, true)
 			if FileAccess.file_exists(stock_path):
@@ -263,10 +272,10 @@ static func reset_slots(from: int, to: int) -> void:
 
 ## The front end's TGA pictures in their slots (0x45879f: GetTextureFromTGA, then NewSprite).
 func use_tgas() -> void:
-	const PATH := "res://data/sprite_tga.json"
-	if not tga_slots.is_empty() or not FileAccess.file_exists(PATH):
+	var path := DataPaths.path("sprite_tga.json")
+	if not tga_slots.is_empty() or not FileAccess.file_exists(path):
 		return
-	var m = JSON.parse_string(FileAccess.get_file_as_string(PATH))
+	var m = JSON.parse_string(FileAccess.get_file_as_string(path))
 	for k: String in m:
 		var tex := PcUi.tga(m[k])
 		if tex:

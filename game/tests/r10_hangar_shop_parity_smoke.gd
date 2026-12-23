@@ -395,6 +395,48 @@ func _ready() -> void:
 		_check(dm.global_basis.orthonormalized().is_equal_approx(h.cam.global_transform.basis.orthonormalized()),
 				"Upgrades grid Pit Droid must follow camera basis rather than tumbling")
 
+	# 12. MP Cantina hides Pit Droid & keeps distinct actor positions; skipping MP_BAR_INTRO does not bleed ui_accept into host/lobby.
+	GameState.tournament = true
+	GameState.pilots_unlocked |= 1
+	var h_mp := Hangar.new()
+	add_child(h_mp)
+	await get_tree().process_frame
+	h_mp.pc.clear()
+	h_mp._shot_frames = -1
+	h_mp.set_state(Hangar.MAIN, Hangar.ROOM_CANTINA)
+	var ElmoActorScript := preload("res://scripts/elmo_actor.gd")
+	var sp_pit: Node3D = h_mp._cantina_guides[1] if h_mp._cantina_guides.size() > 1 else null
+	var sp_jawa: Node3D = null
+	if h_mp._cantina_actors != null:
+		for ch in h_mp._cantina_actors.get_children():
+			if is_instance_of(ch, ElmoActorScript) and ch.actor_type == 10:
+				sp_jawa = ch
+				break
+	_check(sp_pit != null and sp_pit.actor_type == 1 and sp_jawa != null,
+			"Singleplayer Cantina with unlocked pilot must spawn both Pit Droid and Jawa")
+	if sp_pit != null and sp_jawa != null:
+		_check(sp_pit.visible, "Singleplayer Cantina must show Pit Droid")
+		_check(sp_pit.original_position.distance_to(sp_jawa.original_position) > 10.0,
+				"Cantina Pit Droid and Jawa must use distinct waypoints")
+	h_mp.set_state(Hangar.MP_BAR_INTRO, Hangar.ROOM_CANTINA)
+	if sp_pit != null:
+		_check(not sp_pit.visible, "Multiplayer Cantina intro must hide Pit Droid")
+	h_mp._held[&"ui_accept"] = false
+	_press_action(&"ui_accept")
+	h_mp._mp_bar_intro(0.016)
+	_check(h_mp.state == Hangar.MP_BAR, "Pressing ui_accept in MP_BAR_INTRO must skip to MP_BAR")
+	for _f in 5:
+		h_mp._process(0.016)
+		if is_instance_valid(h_mp._mp_bar_ui):
+			h_mp._mp_bar_ui._process(0.016)
+	_release_action(&"ui_accept")
+	_check(is_instance_valid(h_mp._mp_bar_ui) and int(h_mp._mp_bar_ui.get("subview")) == 0 \
+			and not OnlineSession.in_room(),
+			"Skipping MP_BAR_INTRO with ui_accept must stay on MP Bar HOME menu (not bleed into hosting lobby)")
+	if sp_pit != null:
+		_check(not sp_pit.visible, "Multiplayer Cantina bar must keep Pit Droid hidden")
+	h_mp.free()
+
 	h.free()
 	for p: AudioStreamPlayer in Sfx._players:
 		p.stop()

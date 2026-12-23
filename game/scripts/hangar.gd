@@ -308,9 +308,17 @@ func _ready() -> void:
 
 # --- states ---
 
-func set_state(s: int, r := room) -> void:
+static func _canonical_room(s: int, r: int) -> int:
 	if s in [TAUNT, UNLOCK_SHOW]:
-		r = ROOM_HANGAR
+		return ROOM_HANGAR
+	if s in [RESULTS, PLANET, COURSE, VEHICLE, VEHICLE_INTRO,
+			MP_BAR_INTRO, MP_BAR, MP_POD_SELECT, MP_TRACK_VOTE, MP_TRACK_ROULETTE]:
+		return ROOM_CANTINA
+	return r
+
+
+func set_state(s: int, r := room) -> void:
+	r = _canonical_room(s, r)
 	var old_room := room
 	_room_changed = (r >= 0 and r != old_room) or state < 0
 	if r != room and r >= 0:
@@ -398,8 +406,9 @@ func set_state(s: int, r := room) -> void:
 	if s != INSPECT and s != DROIDS and not keep_hangar:
 		_inspect_droids_free()
 		_inspect_background_free()
-	if _cantina_actors:
-		_cantina_actors.visible = room == ROOM_CANTINA and s != TAUNT and s != PLANET_INTRO
+	_sync_cantina_actors_visibility()
+	if s == SPLASH and prev_state >= 0 and pc != null:
+		pc.block_input_frames(2)
 	if NAV_PAGE.has(s) and pc.stack.is_empty():
 		pc.push_page(NAV_PAGE[s])
 		if NAV_PAGE[s] in NAV_BUTTONS:
@@ -407,6 +416,30 @@ func set_state(s: int, r := room) -> void:
 		if s in [MP_POD_SELECT, MP_TRACK_VOTE]:
 			pc.off_ids[4] = true
 		pc.keys_off = true
+	_latch_input()
+
+
+const LATCH_ACTIONS := [&"ui_accept", &"ui_cancel", &"ui_up", &"ui_down", &"ui_left", &"ui_right"]
+
+
+func _latch_input() -> void:
+	for a: StringName in _virt.keys():
+		Input.action_release(a)
+	_virt.clear()
+	_track_click_pending = false
+	for a: StringName in LATCH_ACTIONS:
+		_held[a] = Input.is_action_pressed(a)
+
+
+func _sync_cantina_actors_visibility() -> void:
+	if _cantina_actors == null:
+		return
+	_cantina_actors.visible = room == ROOM_CANTINA and state != TAUNT and state != PLANET_INTRO
+	var mp_cantina := state in [MP_BAR_INTRO, MP_BAR, MP_POD_SELECT, MP_TRACK_VOTE, MP_TRACK_ROULETTE]
+	if _cantina_guides.size() > 1 and is_instance_valid(_cantina_guides[1]):
+		var g1 := _cantina_guides[1] as ElmoActor
+		if g1 != null and g1.actor_type == 1:
+			g1.visible = not mp_cantina
 
 
 ## SetMenuState enables one PC page per state (0x454e2b); five borrow the BACK and OK buttons
@@ -437,6 +470,7 @@ func _nav_event(id: int, kind: String) -> void:
 
 ## Changes state with the original's fade when the room changes (fadeState -1).
 func go(s: int, r := room) -> void:
+	r = _canonical_room(s, r)
 	if r == room:
 		set_state(s, r)
 	else:
@@ -692,14 +726,16 @@ func _cantina_build() -> void:
 	add_child(_cantina_actors)
 	var racer := _random_guest_racer()
 	var other := _cantina_slot39(racer[0])
+	var slots_10_12 := [10, 11, 12]
+	slots_10_12.shuffle()
 	# SetupScreenScene 0x4592d3: slot38 at waypoint 9, slot39 at 10..12 (0x4593d5),
 	# slot 0x17/0x2e at 10..12 (0x4593f1) and slot 0x16/0x2a at waypoint 8
-	# (0x459436). The second droid must not share waypoint 8; that overlap made it
-	# stand inside the other one. The protocol droid keeps yaw 190.08 (0x433e147b).
+	# (0x459436). Keep actors[1] and actors[2] on distinct waypoints so they
+	# never overlap inside the Cantina. The protocol droid keeps yaw 190.08 (0x433e147b).
 	var actors := [
 		[racer[0],racer[1],9,randf()*360.0,racer[2],racer[3]],
-		[other[0],other[1],randi_range(10,12),randf()*360.0,other[2],other[3]],
-		[247,10,randi_range(10,12),randf()*360.0,0x2e,90.0],
+		[other[0],other[1],slots_10_12[0],randf()*360.0,other[2],other[3]],
+		[247,10,slots_10_12[1],randf()*360.0,0x2e,90.0],
 		[244,7,8,190.08,0x2a,90.0]]
 	for i in actors.size():
 		var a: Array = actors[i]
@@ -713,6 +749,7 @@ func _cantina_build() -> void:
 				_cantina_guides[i] = actor
 		else:
 			actor.free()
+	_sync_cantina_actors_visibility()
 
 
 ## Model, Elmo type, idle command and native height (+0x20 in PodData).
@@ -834,6 +871,8 @@ func _process(dt: float) -> void:
 		_arrow_alpha = clampf(_arrow_alpha, 0.0, 254.0)
 		_arrow_dir = -_arrow_dir
 	if not _pending.is_empty():
+		for a: StringName in LATCH_ACTIONS:
+			_held[a] = Input.is_action_pressed(a)
 		_fade += dt * 4.0
 		ui.fade_front = Color(0, 0, 0, minf(_fade, 1.0))
 		if _fade >= 1.0:
@@ -1022,10 +1061,10 @@ func _fit_movie() -> void:
 func _movie_paths(clip: String) -> Dictionary:
 	var lang: String = Sfx.audio_language if Sfx else "en"
 	if lang != "en":
-		var local_video := "res://data/locales/%s/videos/%s.ogv" % [lang, clip]
+		var local_video := DataPaths.path("locales/%s/videos/%s.ogv" % [lang, clip])
 		if FileAccess.file_exists(local_video):
-			return {"video": local_video, "audio": "res://data/locales/%s/videos/%s.mp3" % [lang, clip]}
-	return {"video": "res://data/videos/%s.ogv" % clip, "audio": "res://data/videos/%s.mp3" % clip}
+			return {"video": local_video, "audio": DataPaths.path("locales/%s/videos/%s.mp3" % [lang, clip])}
+	return {"video": DataPaths.path("videos/%s.ogv" % clip), "audio": DataPaths.path("videos/%s.mp3" % clip)}
 
 
 func _show_movie() -> void:
@@ -1035,8 +1074,8 @@ func _show_movie() -> void:
 	var clip: String = _movie_queue[_movie_index]
 	var paths := _movie_paths(clip)
 	var path := str(paths["video"])
-	var stream: VideoStream = ResourceLoader.load(path) as VideoStream if ResourceLoader.exists(path) else null
-	if stream == null and FileAccess.file_exists(path):
+	var stream: VideoStream = null
+	if FileAccess.file_exists(path):
 		var theora := VideoStreamTheora.new()
 		theora.file = path
 		stream = theora
@@ -1050,7 +1089,7 @@ func _show_movie() -> void:
 	_movie_audio.stop()
 	var audio_path := str(paths["audio"])
 	if FileAccess.file_exists(audio_path):
-		var astream: AudioStream = ResourceLoader.load(audio_path) as AudioStream if ResourceLoader.exists(audio_path) else AudioStreamMP3.load_from_file(audio_path)
+		var astream: AudioStream = AudioStreamMP3.load_from_file(audio_path)
 		if astream:
 			_movie_audio.stream = astream
 			_movie_audio.play()
@@ -1605,7 +1644,7 @@ func _load_puppet(id: int) -> void:
 	if _puppet:
 		_puppet.queue_free()
 		_puppet = null
-	if id <= 0 or not FileAccess.file_exists("res://data/models/%d.json" % id):
+	if id <= 0 or not FileAccess.file_exists(DataPaths.path("models/%d.json" % id)):
 		return
 	_puppet = OrigModel.new()
 	if not _puppet.load_model(id):
@@ -1820,7 +1859,7 @@ func _after_results() -> void:
 			GameState.online = false
 			go(MP_BAR, ROOM_CANTINA)
 	elif GameState.demo.is_empty():
-		go(PLANET)
+		go(PLANET, ROOM_CANTINA)
 	else:
 		_begin_race()
 
@@ -1956,10 +1995,10 @@ func _planet(dt: float) -> void:
 	# SetMenuState(13) switches at once (0x43b7f0); course info keeps the holo at 1
 	if (_pressed("ui_accept") or clicked) and t >= 0:
 		_snd(0x54)
-		go(COURSE)
+		go(COURSE, ROOM_CANTINA)
 	elif _pressed("ui_cancel"):
 		_snd(0x4d)
-		go(VEHICLE)
+		go(VEHICLE, ROOM_CANTINA)
 
 
 func _step_planet_holo_visuals(dt: float, allow_browse: bool, mode_label: String) -> Dictionary:
@@ -2182,7 +2221,7 @@ func _init_holo() -> void:
 
 
 func _load_holo(id: int, is_track_wireframe := false) -> Node3D:
-	if not FileAccess.file_exists("res://data/models/%d.json" % id):
+	if not FileAccess.file_exists(DataPaths.path("models/%d.json" % id)):
 		return null
 	var m := OrigModel.new()
 	if not m.load_model(id):
@@ -2291,7 +2330,7 @@ func _draw_coin(x: float, y: float, sc: float) -> void:
 		_hide_coin()
 		return
 	if not is_instance_valid(_coin_node):
-		if not FileAccess.file_exists("res://data/models/%d.json" % TRUGUT_COIN_MODEL):
+		if not FileAccess.file_exists(DataPaths.path("models/%d.json" % TRUGUT_COIN_MODEL)):
 			return
 		_coin_node = OrigModel.new()
 		if not _coin_node.load_model(TRUGUT_COIN_MODEL):
@@ -2400,7 +2439,7 @@ func _course(dt: float) -> void:
 				values.append("%d" % GameState.racers)
 			C_AI:
 				labels.append(Ui320.t(218))
-				values.append(Ui320.t(219 + GameState.ai_speed))
+				values.append(Ui320.t(GameState.ai_speed_key(GameState.ai_speed)))
 	var hard_row := items.find(C_HARDCORE)
 	var prize_y := 0.0
 	var prize_rows := 0
@@ -2436,7 +2475,7 @@ func _course(dt: float) -> void:
 		go(MAIN)
 	elif _pressed("ui_cancel"):
 		_snd(0x4d)
-		go(PLANET)
+		go(PLANET, ROOM_CANTINA)
 
 
 func _change_item(it: int, d: int) -> void:
@@ -2454,7 +2493,7 @@ func _change_item(it: int, d: int) -> void:
 			var i := maxi(STEPS.find(GameState.racers), 0)
 			GameState.racers = STEPS[wrapi(i + d, 0, STEPS.size())]
 		C_AI:
-			GameState.ai_speed = wrapi(GameState.ai_speed + d, 0, 3)
+			GameState.ai_speed = wrapi(GameState.ai_speed + d, 0, 4)
 
 
 ## DrawRecord (0x4403e0): heading, time (or the empty placeholder) and holder name.
@@ -3995,8 +4034,9 @@ static func _fix_shadow_depth(shadow: Node3D, scale := 70.0) -> void:
 	# draws over the pod, pilot and droids. Keep the part node at exact floor height (-157.0),
 	# enable depth testing on its material, and lift the child mesh 0.5 u off the floor to avoid Z-fighting.
 	for mi: MeshInstance3D in shadow.find_children("*", "MeshInstance3D", true, false):
-		if mi.mesh == null:
+		if mi.mesh == null or mi.has_meta("_shadow_depth_fixed"):
 			continue
+		mi.set_meta("_shadow_depth_fixed", true)
 		mi.position.z += 0.5 / maxf(scale, 1.0)
 		for si in mi.mesh.get_surface_count():
 			var mat := mi.get_active_material(si)
@@ -4628,7 +4668,9 @@ func _finish_vehicle_intro() -> void:
 
 
 func _vehicle_intro(dt: float) -> void:
-	if _pressed(&"ui_accept") or _pressed(&"ui_cancel"):
+	var acc := _pressed(&"ui_accept")
+	var can := _pressed(&"ui_cancel")
+	if acc or can:
 		_finish_vehicle_intro()
 		return
 	var moved := _cam_t >= 1.0
@@ -4788,7 +4830,9 @@ func _results(dt: float) -> void:
 		if res_ram_bonus > 0:
 			ui.text(160,218,"~c~sRAM BONUS: %d" % res_ram_bonus,CYAN)
 
-	if _pressed("ui_accept") or _pressed("ui_cancel"):
+	var acc := _pressed(&"ui_accept")
+	var can := _pressed(&"ui_cancel")
+	if acc or can:
 		_snd(0x54)
 		if GameState.tournament and not res_out and res_place > 0 and res_place <= 3 and res_track_idx == 6:
 			var top: Array[int] = []
@@ -4837,6 +4881,7 @@ var _unlock_droid: OrigModel
 func _enter_unlock_show() -> void:
 	show_t = 12.0
 	show_moved = false
+	_display_time = 0.0
 	_load_pod(res_unlocked if res_unlocked >= 0 else int(GameState.hangar.tracks[GameState.track].favourite))
 	_native_display_pod(SHOW_POD)
 	if _unlock_droid:
@@ -4856,12 +4901,19 @@ func _enter_unlock_show() -> void:
 func _unlock_show(dt: float) -> void:
 	var p := SHOW_POD + Vector3(0, -100.0 * (12.0 - show_t), 0)
 	_native_display_pod(p)
+	_display_time += dt
+	for m in _pod_models:
+		if m is OrigModel:
+			(m as OrigModel).display_bob(_display_time)
+	_update_display_cables()
 	if show_t <= 10.0 and not show_moved:
 		show_moved = true
-		cam_look(_orig(SHOW_EYE+Vector3(500,0,0)),_orig(SHOW_FOCUS))
+		cam_look(_orig(SHOW_EYE+Vector3(500,0,0)),Vector3.ZERO)
 	show_t -= dt
-	if show_t <= 0.0 or _pressed(&"ui_accept") or _pressed(&"ui_cancel"):
-		go(RESULTS)
+	var acc := _pressed(&"ui_accept")
+	var can := _pressed(&"ui_cancel")
+	if show_t <= 0.0 or acc or can:
+		go(RESULTS, ROOM_CANTINA)
 
 
 # --- taunt (state 15, 43ca30) ---
@@ -5010,7 +5062,9 @@ func _taunt(dt: float) -> void:
 		ui.text(160, 200, "~c~s" + Ui320.t("TAUNT%d" % GameState.base_pilot(GameState.pilot)), Color8(170, 170, 0))
 	if taunt_t > 0.0:
 		taunt_t -= dt * 0.5
-		if taunt_t > 0.0 and not (_pressed(&"ui_accept") or _pressed(&"ui_cancel")):
+		var acc := _pressed(&"ui_accept")
+		var can := _pressed(&"ui_cancel")
+		if taunt_t > 0.0 and not (acc or can):
 			return
 	taunt_t = 0.0
 	Sfx.stop_voices()
@@ -5213,6 +5267,7 @@ func _set_mp_bar_visible(on: bool) -> void:
 		_mp_bar_layer.visible = true
 		_mp_bar_ui.visible = true
 		_mp_bar_ui.call("set_subview", 3 if OnlineSession.in_room() else 0)
+		_mp_bar_ui.call("sync_held_input", 2)
 	elif is_instance_valid(_mp_bar_layer):
 		_mp_bar_ui.visible = false
 		_mp_bar_layer.visible = false
@@ -5263,7 +5318,9 @@ func _enter_mp_bar_intro() -> void:
 
 
 func _mp_bar_intro(_dt: float) -> void:
-	if _pressed(&"ui_accept") or _pressed(&"ui_cancel"):
+	var acc := _pressed(&"ui_accept")
+	var can := _pressed(&"ui_cancel")
+	if acc or can:
 		_snd(0x54)
 		cam_look(_orig(MP_BAR_EYE), _orig(MP_BAR_AT), true)
 		set_state(MP_BAR, ROOM_CANTINA)

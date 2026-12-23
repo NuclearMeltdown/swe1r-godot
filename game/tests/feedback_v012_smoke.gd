@@ -449,8 +449,15 @@ func _ready() -> void:
 			"T06 N26 floodgate must pick initially-open branch 1 before first trigger activation")
 	tr06._trig_obj[1] = 1
 	tr06._trig_t[1] = 4.0
-	check(tr06.floodgate_open_branch(26, tr06.node_pos[26], 450.0) == 0,
-			"T06 N26 floodgate must predictively pick branch 0 when crossing armed trigger will flip doors")
+	check(tr06.floodgate_open_branch(26, tr06.node_pos[26], 450.0) == 1,
+			"T06 N26 floodgate at 450 u/s must not steer into branch 0 while entry door is still ~79% closed")
+	check(tr06.floodgate_caution_dist(26, tr06.node_pos[26], 450.0) < 500.0,
+			"T06 N26 floodgate at 450 u/s must report mid-slide caution distance when armed trigger flips doors")
+	check(tr06.floodgate_open_branch(26, tr06.node_pos[26], 150.0) == 0,
+			"T06 N26 floodgate at 150 u/s must predictively pick branch 0 when door opens past halfway by arrival")
+	var tun0 := tr06.floodgate_tunnel_status(27, 28, tr06.node_pos[27], 450.0, true)
+	check(tun0.x < 600.0 and tun0.y < 600.0,
+			"T06 branch 0 tunnel status must report finite exit and caution distance when exit door is closed")
 
 	var tr08 := Track.new()
 	tr08.planet = 2
@@ -469,15 +476,49 @@ func _ready() -> void:
 			"T24 Abyss N14 must identify branch 1 as both shorter and higher upper path (got %s)" % str(f14))
 
 	var race_probe := Race.new()
-	check(absf(race_probe._track_grip(19, false) - 2.5) < 0.001 \
-			and absf(race_probe._track_grip(20, false) - 2.2) < 0.001 \
-			and absf(race_probe._track_grip(0, false) - 3.0) < 0.001 \
-			and absf(race_probe._track_grip(19, true) - 3.0) < 0.001, \
-			"DEFAULT_AI_TRACK_GRIP must provide calibrated defaults and respect --raw-ai")
+	check(not race_probe.has_method("_track_grip") and not race_probe.has_method("_track_skill_offset"),
+			"AI must not use per-track grip or skill offsets")
 	race_probe.track.free()
 	race_probe.pause_menu.ui.free()
 	race_probe.pause_menu.free()
 	race_probe.free()
+
+	# 12. Native DualSense / PlayStation controller detection and button/axis labels.
+	check(Controls.pad_style_for("DualSense Wireless Controller", {"vendor_id": 0x054c, "product_id": 0x0ce6}) == "ds5",
+			"DualSense USB/BT VID/PID must resolve to ds5")
+	check(Controls.pad_style_for("DualSense Edge Wireless Controller", {"vendor_id": "054c", "product_id": "0df2"}) == "ds5",
+			"DualSense Edge hex VID/PID must resolve to ds5")
+	check(Controls.pad_style_for("PS4 Controller", {"vendor_id": 0x054c, "product_id": 0x09cc}) == "ps4",
+			"DualShock 4 VID/PID must resolve to ps4")
+	check(Controls.pad_style_for("XInput Gamepad", {"vendor_id": 0x045e, "product_id": 0x02ea}) == "xbox",
+			"Xbox gamepad must resolve to xbox")
+	check(Controls.event_name(Controls.pad_button(JOY_BUTTON_A), "ds5") == "CROSS"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_B), "ds5") == "CIRCLE"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_X), "ds5") == "SQUARE"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_Y), "ds5") == "TRIANGLE"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_LEFT_SHOULDER), "ds5") == "L1"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_RIGHT_SHOULDER), "ds5") == "R1"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_BACK), "ds5") == "CREATE"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_BACK), "ps4") == "SHARE"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_START), "ds5") == "OPTIONS"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_TOUCHPAD), "ds5") == "TOUCHPAD"
+			and Controls.event_name(Controls.pad_axis(JOY_AXIS_TRIGGER_LEFT, 1.0), "ds5") == "L2"
+			and Controls.event_name(Controls.pad_axis(JOY_AXIS_TRIGGER_RIGHT, 1.0), "ds5") == "R2"
+			and Controls.event_name(Controls.pad_button(JOY_BUTTON_A), "xbox") == "A"
+			and Controls.event_name(Controls.pad_axis(JOY_AXIS_TRIGGER_RIGHT, 1.0), "xbox") == "RT",
+			"PlayStation vs Xbox button/axis names must match controller style")
+
+	# 13. AI speed tier labels resolve cleanly across all 4 tiers in all 5 languages (incl. Master fallback without T683 in texts.json).
+	for lang: String in ["en", "de", "fr", "es", "it"]:
+		Ui320.set_language(lang)
+		for idx_ai in 4:
+			var k := GameState.ai_speed_key(idx_ai)
+			var txt := Ui320.t(k)
+			check(k.begins_with("T") and not txt.is_empty(),
+					"AI speed key %d (%s) must resolve to non-empty text in %s" % [idx_ai, k, lang])
+			if lang == "en" and idx_ai == 3:
+				check(txt.contains("Master"), "EN Master label must resolve via PORT_TEXTS_EN fallback (got '%s')" % txt)
+	Ui320.set_language("en")
 
 	sc.free()
 	Controls.restore(snap)

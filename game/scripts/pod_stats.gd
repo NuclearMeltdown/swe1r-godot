@@ -28,7 +28,7 @@ static var _all: Array[PodStats] = []
 
 static func all() -> Array[PodStats]:
 	if _all.is_empty():
-		var json: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(DATA))
+		var json: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("racers.json")))
 		for row: Dictionary in json["racers"]:
 			var s := PodStats.new()
 			s.racer_name = row["name"]

@@ -12,6 +12,7 @@ func check(ok: bool, why: String) -> void:
 
 
 func _ready() -> void:
+	Controls.cockpit_comfort = true
 	await get_tree().process_frame
 	var pod := Pod.new()
 	pod.pilot = 0
@@ -143,6 +144,68 @@ func _ready() -> void:
 			tc.free()
 			tp.free()
 
+	if not failed:
+		# Verify dynamic cockpit (cockpit_comfort = false): authentic cockpit swing with damped
+		# roll, travel-direction tracking, 1:1 eye anchor, and clean sightline without clipping.
+		Controls.cockpit_comfort = false
+		for pid in [0, 12]:
+			var dp := Pod.new()
+			dp.pilot = pid
+			dp.stats = PodStats.by_id(pid)
+			add_child(dp)
+			dp.set_physics_process(false)
+			await get_tree().process_frame
+			var dc := ChaseCamera.new()
+			dc.target = dp
+			add_child(dc)
+			dc.mode = ChaseCamera.Mode.COCKPIT
+			dc._update(1.0 / 60.0)
+			dp.turn_rate = -dp.stats.max_turn_rate * 0.9 if dp.stats else -60.0
+			dp.speed_value = 320.0
+			dp.velocity_dir = (-dp.global_basis.z + dp.global_basis.x * 0.22).normalized() * 320.0
+			dp.ground_dist = dp.stats.hover_height if dp.stats else 4.0
+			dp._model._spring_vel = Vector3(1.5, 4.0, 1.0)
+			for _k in 24:
+				dp._model.animate(dp, 1.0 / 30.0)
+				dc._update(1.0 / 30.0)
+			var dyn_eye := dp.cockpit_eye()
+			check(dyn_eye != null and dc.global_position.distance_to(dyn_eye.global_position) < 0.001,
+					"Pilot %d dynamic cockpit must stay glued 1:1 to eye" % pid)
+			var dyn_roll := absf(rad_to_deg(asin(clampf(dc.global_basis.x.y, -1.0, 1.0))))
+			check(dyn_roll <= 14.0, "Pilot %d dynamic cockpit roll must be damped <= 14° (got %.2f°)" % [pid, dyn_roll])
+			# Compare swung hull basis vs travel look direction to verify dynamic swing exists
+			var eye_fwd := -dyn_eye.global_basis.z.normalized()
+			var cam_fwd := -dc.global_basis.z.normalized()
+			var swing_deg := rad_to_deg(acos(clampf(eye_fwd.dot(cam_fwd), -1.0, 1.0)))
+			check(swing_deg > 1.0, "Pilot %d dynamic cockpit hull should swing noticeably vs travel direction (got %.2f°)" % [pid, swing_deg])
+			if dp._model._turners.size() > 2:
+				var cam_inv := dc.global_transform.affine_inverse()
+				var tan_half := tan(deg_to_rad(dc.fov * 0.5))
+				var max_center_ndc_y := -INF
+				var max_in_frustum_y := -INF
+				var aspect := 16.0 / 9.0
+				for cn: Node in dp._model._turners[2].find_children("*", "MeshInstance3D", true, false):
+					var cmi := cn as MeshInstance3D
+					if cmi and cmi.mesh and cmi.visible and cmi.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+						var cxf := cam_inv * cmi.global_transform
+						for si in cmi.mesh.get_surface_count():
+							for cv: Vector3 in cmi.mesh.surface_get_arrays(si)[Mesh.ARRAY_VERTEX]:
+								var cp := cxf * cv
+								if cp.z < -0.05:
+									var ny := cp.y / (-cp.z * tan_half)
+									var nx := cp.x / (-cp.z * tan_half * aspect)
+									if absf(nx) < 0.35:
+										max_center_ndc_y = maxf(max_center_ndc_y, ny)
+									if absf(nx) <= 1.0:
+										max_in_frustum_y = maxf(max_in_frustum_y, ny)
+				check(max_center_ndc_y <= 0.05,
+						"Pilot %d dynamic cockpit center sightline must stay clear (max_center_ndc_y=%.3f)" % [pid, max_center_ndc_y])
+				check(max_in_frustum_y <= 0.20,
+						"Pilot %d dynamic cockpit side cowls must not block upper frustum corners (max_in_frustum_y=%.3f)" % [pid, max_in_frustum_y])
+			dc.free()
+			dp.free()
+
+	Controls.cockpit_comfort = false
 	if not failed:
 		print("PASS in-race cockpit camera Helmet-Cam stabilization, eye reset, and ego geometry clipping")
 	get_tree().quit(1 if failed else 0)

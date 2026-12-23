@@ -409,10 +409,11 @@ def install_status(target: Path) -> dict:
         if sys.platform == "linux"
         else {"steam_found": False, "accounts": [], "installed": False, "steam_running": False, "icon": ""}
     )
+    pck_ready = (target / "engine" / "game.pck").is_file()
     return {
         "target": str(target),
         "installed": installed,
-        "godot_ready": installed and cache_path.is_file(),
+        "godot_ready": installed and (pck_ready or cache_path.is_file()),
         "edition": edition,
         "source": marker.get("source", ""),
         "hd_pods": hd_pods,
@@ -424,15 +425,17 @@ def install_status(target: Path) -> dict:
 
 
 def _godot_import_and_verify(engine: Path, game_dir: Path, data_dir: Path, log: Path) -> None:
-    console = engine.with_name(engine.name.replace(".exe", "_console.exe")) if os.name == "nt" else engine
-    runner = console if console.is_file() else engine
-    run([str(runner), "--headless", "--path", str(game_dir), "--import"], log)
-    errors = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
-              if "SCRIPT ERROR:" in line or "Parse Error:" in line or line.startswith("ERROR:")]
-    if errors:
-        raise ValueError(f"Godot reported import errors. Details: {log}")
-    if not (game_dir / ".godot" / "global_script_class_cache.cfg").is_file():
-        raise ValueError(f"Godot script class cache was not created. Details: {log}")
+    pck_mode = (engine.parent / "game.pck").is_file() or (game_dir.parent / "engine" / "game.pck").is_file()
+    if not pck_mode:
+        console = engine.with_name(engine.name.replace(".exe", "_console.exe")) if os.name == "nt" else engine
+        runner = console if console.is_file() else engine
+        run([str(runner), "--headless", "--path", str(game_dir), "--import"], log)
+        errors = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                  if "SCRIPT ERROR:" in line or "Parse Error:" in line or line.startswith("ERROR:")]
+        if errors:
+            raise ValueError(f"Godot reported import errors. Details: {log}")
+        if not (game_dir / ".godot" / "global_script_class_cache.cfg").is_file():
+            raise ValueError(f"Godot script class cache was not created. Details: {log}")
     for required in ["setup.json", "hangar.json", "pod_data.json", "racers.json", "upgrades.json",
                      "ui_pc.json", "sprite_slots.json", "display_scene.json", "sounds/bank.json",
                      "sounds/ambient.json", "tracks/24/track.json"]:
@@ -617,17 +620,36 @@ def install(args, progress: Progress):
             run_hd_step(resolved_source, data, hd_pods, hd_fonts, progress, log, 70, 14)
         elif (ROOT / "game/data/hd/manifest.json").is_file() and getattr(args, "copy_existing_hd", False):
             shutil.copytree(ROOT / "game/data/hd", data / "hd", dirs_exist_ok=True)
-        progress.emit("import", "Building Godot shader & script cache ...", 88)
-        (port / "engine").mkdir()
-        shutil.copy2(engine, port / "engine" / engine.name)
-        if os.name == "nt":
-            console = engine.with_name(engine.name.replace(".exe", "_console.exe"))
-            if console.is_file():
-                shutil.copy2(console, port / "engine" / console.name)
-            (port / "engine" / "._sc_").touch()
+        progress.emit("import", "Preparing Godot runtime ...", 88)
+        eng_dest = port / "engine"
+        eng_dest.mkdir()
+        root_engine = ROOT / "engine"
+        if (root_engine / "game.pck").is_file():
+            for fname in [
+                "._sc_",
+                "game.pck",
+                "patcher.pck",
+                "SWE1R-Godot-Runtime.exe",
+                "SWE1R-Godot-Runtime",
+                "libwebrtc_native.windows.template_release.x86_64.dll",
+                "libwebrtc_native.linux.template_release.x86_64.so",
+            ]:
+                src_f = root_engine / fname
+                if src_f.is_file():
+                    shutil.copy2(src_f, eng_dest / fname)
+                    if os.name != "nt" and fname == "SWE1R-Godot-Runtime":
+                        (eng_dest / fname).chmod(0o755)
+            _godot_import_and_verify(eng_dest / ("SWE1R-Godot-Runtime.exe" if os.name == "nt" else "SWE1R-Godot-Runtime"), port / "game", data, log)
         else:
-            (port / "engine" / engine.name).chmod(0o755)
-        _godot_import_and_verify(port / "engine" / engine.name, port / "game", data, log)
+            shutil.copy2(engine, eng_dest / engine.name)
+            if os.name == "nt":
+                console = engine.with_name(engine.name.replace(".exe", "_console.exe"))
+                if console.is_file():
+                    shutil.copy2(console, eng_dest / console.name)
+                (eng_dest / "._sc_").touch()
+            else:
+                (eng_dest / engine.name).chmod(0o755)
+            _godot_import_and_verify(eng_dest / engine.name, port / "game", data, log)
         state = {
             "format": 2,
             "created": datetime.now(timezone.utc).isoformat(),

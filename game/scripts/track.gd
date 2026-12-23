@@ -106,6 +106,7 @@ var finish_gate: OrigModel = null
 var _finish_beam_mat: ShaderMaterial = null
 var _finish_gate_lights: Array[OmniLight3D] = []
 var _floodgate_forks: Dictionary = {}      # fork_node -> {trig, open_at_0, pos, anim_obj}
+var _floodgate_branch_nodes: Dictionary = {} # branch/exit node -> {fork, branch, exit_node, merge_node, exit_pos}
 
 
 ## points: Array of [Vector3 position, float bank_degrees]
@@ -291,7 +292,7 @@ func load_original(dir: String) -> String:
 		lights.track = self
 		add_child(lights)
 	# swrRace_LoadTrackScene 0x4655f4..0x46563a: Planet 4 Track 0 extra wave animation (model 297).
-	if planet == 4 and planet_track == 0 and FileAccess.file_exists("res://data/models/297.json"):
+	if planet == 4 and planet_track == 0 and FileAccess.file_exists(DataPaths.path("models/297.json")):
 		var beach := OrigModel.create(297)
 		beach.name = "BeachAnim297"
 		if mirrored:
@@ -306,6 +307,7 @@ func load_original(dir: String) -> String:
 ## open at a.time == 0 vs a.time == dur, matching mirrored geometry when track.mirrored is set.
 func _index_floodgate_forks() -> void:
 	_floodgate_forks.clear()
+	_floodgate_branch_nodes.clear()
 	for ti in _trig.size():
 		var d: Dictionary = _trig[ti]
 		if int(d.type) != 307:
@@ -327,12 +329,24 @@ func _index_floodgate_forks() -> void:
 				best_f = f
 		if best_f < 0:
 			continue
-		var n0 := node_pos[next_of(best_f, 0)]
-		var n1 := node_pos[next_of(best_f, 1)]
+		var b0 := next_of(best_f, 0)
+		var b1 := next_of(best_f, 1)
+		var n0 := node_pos[b0]
+		var n1 := node_pos[b1]
+		var e0_n := next_of(b0, 0) if next_count(b0) > 0 else b0
+		var e1_n := next_of(b1, 0) if next_count(b1) > 0 else b1
+		var m0_n := next_of(e0_n, 0) if next_count(e0_n) > 0 else e0_n
+		var m1_n := next_of(e1_n, 0) if next_count(e1_n) > 0 else e1_n
+		var e0 := node_pos[e0_n]
+		var e1 := node_pos[e1_n]
 		var d0_t0 := INF
 		var d0_td := INF
 		var d1_t0 := INF
 		var d1_td := INF
+		var ed0_t0 := INF
+		var ed0_td := INF
+		var ed1_t0 := INF
+		var ed1_td := INF
 		var primary_obj := -1
 		for raw_oi in anim_objs:
 			var oi := int(raw_oi)
@@ -355,38 +369,174 @@ func _index_floodgate_forks() -> void:
 				d0_td = minf(d0_td, pd.distance_to(n0))
 				d1_t0 = minf(d1_t0, p0.distance_to(n1))
 				d1_td = minf(d1_td, pd.distance_to(n1))
+				ed0_t0 = minf(ed0_t0, p0.distance_to(e0))
+				ed0_td = minf(ed0_td, pd.distance_to(e0))
+				ed1_t0 = minf(ed1_t0, p0.distance_to(e1))
+				ed1_td = minf(ed1_td, pd.distance_to(e1))
 				break
 		if primary_obj < 0:
 			continue
 		var open_at_0 := 1 if (d0_t0 < d0_td and d1_t0 > d1_td) else (0 if (d1_t0 < d1_td and d0_t0 > d0_td) else -1)
+		var exit_open_at_0 := 1 if (ed0_t0 < ed0_td and ed1_t0 > ed1_td) else (0 if (ed1_t0 < ed1_td and ed0_t0 > ed0_td) else open_at_0)
 		if open_at_0 >= 0:
-			_floodgate_forks[best_f] = {trig = ti, open_at_0 = open_at_0, pos = tc, anim_obj = primary_obj}
+			_floodgate_forks[best_f] = {
+				trig = ti,
+				open_at_0 = open_at_0,
+				exit_open_at_0 = exit_open_at_0,
+				pos = tc,
+				door_pos = (n0 + n1) * 0.5,
+				exit_pos = (e0 + e1) * 0.5,
+				anim_obj = primary_obj,
+			}
+			var info0 := {fork = best_f, branch = 0, exit_node = e0_n, merge_node = m0_n, exit_pos = e0}
+			var info1 := {fork = best_f, branch = 1, exit_node = e1_n, merge_node = m1_n, exit_pos = e1}
+			_floodgate_branch_nodes[b0] = info0
+			_floodgate_branch_nodes[e0_n] = info0
+			_floodgate_branch_nodes[b1] = info1
+			_floodgate_branch_nodes[e1_n] = info1
+
+
+func _floodgate_pred_frac(fg: Dictionary, pod_pos_u: Vector3, pod_speed: float, target_pos: Vector3) -> float:
+	var ti := int(fg.trig)
+	var dur := 1.0
+	var t_now := 0.0
+	var spd := 0.0
+	for a: Dictionary in _obj_anims[int(fg.anim_obj)]:
+		if int(a.type) in [8, 9]:
+			dur = maxf(float(a.dur), 0.001)
+			t_now = clampf(float(a.time), 0.0, dur)
+			spd = float(a.speed)
+			break
+	var v_u := maxf(pod_speed, 120.0)
+	var eta_trig := clampf(pod_pos_u.distance_to(fg.pos) / v_u, 0.0, 2.5)
+	var eta_door := clampf(pod_pos_u.distance_to(target_pos) / v_u, eta_trig, 4.0)
+	var pred_time := 0.0
+	if _trig_obj[ti] >= 0 and (_trig_t[ti] + eta_trig) > 3.0:
+		var t_at_trig := clampf(t_now + spd * eta_trig, 0.0, dur)
+		pred_time = clampf(t_at_trig - spd * maxf(eta_door - eta_trig, 0.0), 0.0, dur)
+	else:
+		pred_time = clampf(t_now + spd * eta_door, 0.0, dur)
+	return pred_time / dur
+
+
+func _floodgate_eval(fg: Dictionary, pod_pos_u: Vector3, pod_speed: float, cur_branch: int = -1) -> Vector2:
+	var open_in := int(fg.open_at_0)
+	var open_out := int(fg.exit_open_at_0)
+	var f_in := _floodgate_pred_frac(fg, pod_pos_u, pod_speed, fg.door_pos)
+	var f_out := _floodgate_pred_frac(fg, pod_pos_u, pod_speed, fg.exit_pos)
+	var clear_in_0 := (1.0 - f_in) if open_in == 0 else f_in
+	var clear_out_0 := (1.0 - f_out) if open_out == 0 else f_out
+	var clear_in_1 := 1.0 - clear_in_0
+	var clear_out_1 := 1.0 - clear_out_0
+	var open0 := minf(clear_in_0, clear_out_0)
+	var open1 := minf(clear_in_1, clear_out_1)
+	var closing0 := clear_out_0 < clear_in_0 - 0.02
+	var closing1 := clear_out_1 < clear_in_1 - 0.02
+	var bad0 := closing0 and clear_out_0 < 0.72 and clear_in_1 > 0.35
+	var bad1 := closing1 and clear_out_1 < 0.72 and clear_in_0 > 0.35
+	var eff0 := open0 * 0.25 if bad0 else open0
+	var eff1 := open1 * 0.25 if bad1 else open1
+	if cur_branch in [0, 1] and pod_pos_u.distance_to(fg.door_pos) < 360.0:
+		var score0 := eff0 + (0.14 if (cur_branch == 0 and not bad0) else 0.0)
+		var score1 := eff1 + (0.14 if (cur_branch == 1 and not bad1) else 0.0)
+		var best_b := 0 if score0 >= score1 else 1
+		return Vector2(float(best_b), open0 if best_b == 0 else open1)
+	var best_b := 0 if eff0 >= eff1 else 1
+	return Vector2(float(best_b), open0 if best_b == 0 else open1)
 
 
 ## Returns which branch of fork_node will be open once the approaching pod crosses its Trigger 307,
 ## or -1 if fork_node is not controlled by a Trigger 307 floodgate.
-func floodgate_open_branch(fork_node: int, pod_pos_u: Vector3, pod_speed: float = 400.0) -> int:
+func floodgate_open_branch(fork_node: int, pod_pos_u: Vector3, pod_speed: float = 400.0, cur_branch: int = -1) -> int:
 	if not _floodgate_forks.has(fork_node):
 		return -1
+	return int(_floodgate_eval(_floodgate_forks[fork_node], pod_pos_u, pod_speed, cur_branch).x)
+
+
+## Distance to the floodgate doorway when it is predicted to be mid-slide on arrival, else INF.
+func floodgate_caution_dist(fork_node: int, pod_pos_u: Vector3, pod_speed: float = 400.0, cur_branch: int = -1, hardcore: bool = false) -> float:
+	if not _floodgate_forks.has(fork_node):
+		return INF
 	var fg: Dictionary = _floodgate_forks[fork_node]
+	var door_d := pod_pos_u.distance_to(fg.door_pos)
+	var thresh := 0.84 if hardcore else 0.78
 	var ti := int(fg.trig)
-	var open_at_0 := int(fg.open_at_0)
-	var moving_to_dur := false
+	var flip_soon := hardcore and door_d < 520.0 and _trig_obj[ti] >= 0 and _trig_t[ti] > 2.3
+	if _floodgate_eval(fg, pod_pos_u, pod_speed, cur_branch).y < thresh or flip_soon:
+		return door_d
+	return INF
+
+
+## Distance to the floodgate doorway for fork_node, or INF if fork_node is not a Trigger 307 floodgate.
+func floodgate_dist(fork_node: int, pod_pos_u: Vector3) -> float:
+	if not _floodgate_forks.has(fork_node):
+		return INF
+	return pod_pos_u.distance_to(_floodgate_forks[fork_node].door_pos)
+
+
+func is_floodgate_node(node: int) -> bool:
+	return _floodgate_branch_nodes.has(node)
+
+
+## Returns Vector2(exit_dist, caution_dist) while a pod is inside a Trigger 307 floodgate tunnel
+## upstream of its branch exit door, else Vector2(INF, INF). Accounts for active exit-door motion
+## and the worst-case flip if a trailing pod re-triggers Trigger 307 while the pod is still inside.
+func floodgate_tunnel_status(n0: int, n1: int, pod_pos_u: Vector3, pod_speed: float, hardcore: bool = false) -> Vector2:
+	var bn: Variant = _floodgate_branch_nodes.get(n1)
+	if bn == null:
+		bn = _floodgate_branch_nodes.get(n0)
+	if bn == null:
+		return Vector2(INF, INF)
+	var exit_node := int(bn.exit_node)
+	var merge_node := int(bn.merge_node)
+	var exit_pos: Vector3 = bn.exit_pos
+	if n0 == exit_node and n1 == merge_node:
+		var fwd := node_pos[merge_node] - exit_pos
+		if fwd.length_squared() > 1.0 and (exit_pos - pod_pos_u).dot(fwd.normalized()) < -95.0:
+			return Vector2(INF, INF)
+	var dist_exit := maxf(pod_pos_u.distance_to(exit_pos), 0.0)
+	var fg: Dictionary = _floodgate_forks[int(bn.fork)]
+	var ti := int(fg.trig)
+	var dur := 1.0
+	var t_now := 0.0
+	var spd := 0.0
 	for a: Dictionary in _obj_anims[int(fg.anim_obj)]:
 		if int(a.type) in [8, 9]:
-			moving_to_dur = float(a.speed) > 0.0
+			dur = maxf(float(a.dur), 0.001)
+			t_now = clampf(float(a.time), 0.0, dur)
+			spd = float(a.speed)
 			break
-	var eta := clampf(pod_pos_u.distance_to(fg.pos) / maxf(pod_speed * 0.31, 100.0), 0.0, 2.0)
-	var will_flip := _trig_obj[ti] >= 0 and (_trig_t[ti] + eta) > 3.0
-	var target_at_dur := (not moving_to_dur) if will_flip else moving_to_dur
-	return (1 - open_at_0) if target_at_dur else open_at_0
+	var eta := clampf(dist_exit / maxf(pod_speed, 120.0), 0.0, 4.0)
+	var f_now := t_now / dur
+	var f_eta := clampf(t_now + spd * eta, 0.0, dur) / dur
+	var open_out := int(fg.exit_open_at_0)
+	var my_branch := int(bn.branch)
+	var open_now := (1.0 - f_now) if open_out == 0 else f_now
+	var open_eta := (1.0 - f_eta) if open_out == 0 else f_eta
+	if my_branch == 1:
+		open_now = 1.0 - open_now
+		open_eta = 1.0 - open_eta
+	var open_worst := minf(open_now, open_eta)
+	var flip_in := maxf(3.0 - _trig_t[ti], 0.0) if _trig_obj[ti] >= 0 else 0.0
+	if flip_in < eta and (hardcore or dist_exit > 120.0):
+		var t_at_flip := clampf(t_now + spd * flip_in, 0.0, dur)
+		var f_flip := clampf(t_at_flip - spd * (eta - flip_in), 0.0, dur) / dur
+		var open_flip := (1.0 - f_flip) if open_out == 0 else f_flip
+		if my_branch == 1:
+			open_flip = 1.0 - open_flip
+		open_worst = minf(open_worst, open_flip)
+	var closing := open_eta < open_now - 0.02
+	var safe_thresh := 0.88 if hardcore else 0.78
+	var need_caution := (open_eta < 0.38) if closing else (open_worst < safe_thresh)
+	var caution_d := dist_exit if need_caution else INF
+	return Vector2(dist_exit, caution_d)
 
 
 ## swrObjJdge_SetupStartingGrid (0x46568f / 0x465d50..0x466364): places gate01_part (model 310)
 ## at the start/finish spline matrix lifted +22 units (+6.11 m) and rotated 180° around up.
 ## Replaces the flat 2D energy quad on nodes[2] with a physical 3D volumetric plasma beam.
 func _spawn_finish_gate() -> void:
-	if not FileAccess.file_exists("res://data/models/%d.json" % FINISH_GATE_MODEL):
+	if not FileAccess.file_exists(DataPaths.path("models/%d.json" % FINISH_GATE_MODEL)):
 		return
 	var f := frame_at(0.0 if closed else length)
 	var gate := OrigModel.create(FINISH_GATE_MODEL)
@@ -906,7 +1056,7 @@ func _load_triggers(info: Dictionary) -> void:
 		var f := int(d.flags)
 		match int(d.type):
 			108:
-				if FileAccess.file_exists("res://data/models/197.json") and FileAccess.file_exists("res://data/models/196.json"):
+				if FileAccess.file_exists(DataPaths.path("models/197.json")) and FileAccess.file_exists(DataPaths.path("models/196.json")):
 					var flag := SLALOM_FLAG.new()
 					flag.name = "SlalomFlag%d" % i
 					add_child(flag)
@@ -1238,7 +1388,7 @@ func _spawn_trig_prop(i: int, ty: int, obj: int) -> void:
 	if spec.size() < 2 or planet != int(spec[0]):
 		return
 	var mid := int(spec[1])
-	if not FileAccess.file_exists("res://data/models/%d.json" % mid):
+	if not FileAccess.file_exists(DataPaths.path("models/%d.json" % mid)):
 		return
 	var prop := OrigModel.create(mid)
 	prop.name = "TrigProp%d_%d" % [i, mid]
@@ -1251,7 +1401,7 @@ func _spawn_trig_prop(i: int, ty: int, obj: int) -> void:
 ## Trigger 211 (Planet 4/5): place animated flame model 317 using trigger center - 0.5*h and dir
 ## orthonormalized with world +Z (0x47d533..0x47d6b7); Planet 5 scales by 2.4 (0x47e220).
 func _spawn_flame_prop(i: int, d: Dictionary) -> void:
-	if not FileAccess.file_exists("res://data/models/317.json"):
+	if not FileAccess.file_exists(DataPaths.path("models/317.json")):
 		return
 	var lvec := _trig_dir[i].normalized()
 	if lvec.length_squared() < 1e-6:
@@ -1284,7 +1434,7 @@ func _spawn_trig_fx(ty: int, world_pos: Vector3, pod_fwd := Vector3.ZERO) -> voi
 		501: slot = 5
 		_: return
 	var mid := int(TRIG_FX_MODELS.get(planet, {}).get(slot, -1))
-	if mid < 0 or not FileAccess.file_exists("res://data/models/%d.json" % mid):
+	if mid < 0 or not FileAccess.file_exists(DataPaths.path("models/%d.json" % mid)):
 		return
 	var fx: OrigModel = _trig_fx_nodes.get(slot)
 	if not is_instance_valid(fx):

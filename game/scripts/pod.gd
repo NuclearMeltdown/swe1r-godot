@@ -29,6 +29,8 @@ var controller: PodController
 var locked := true                       # true during the countdown
 var _hold_on_grid := false
 var _grid_floor_found := false
+var _grid_back := 0.0
+var _grid_lat := 0.0
 var start_window := false                # flags1 0x800: 0.05..0.3 s before 'Go', set by the race
 var start_tried := false                 # flags1 0x1000: only the first press counts
 var start_boost := false                 # flags1 0x2000: thrust x4 until released or 290
@@ -266,14 +268,31 @@ func _physics_process(delta: float) -> void:
 		# zero speed otherwise make the entire starting grid bounce visibly.
 		if not _grid_floor_found:
 			var hit := _ground_ray(old, Vector3.DOWN)
-			if not hit.is_empty():
+			var on_void := hit.is_empty() or (float(hit.dist) - RAY_SKIN) >= 1000.0
+			if on_void and _grid_back > 0.0 and track != null and track.length > 10.0:
+				var tf := track.frame_at(fposmod(-_grid_back * UNIT, track.length))
+				for lat_try: float in [_grid_lat, _grid_lat * 0.5, 0.0, -_grid_lat * 0.5]:
+					var cand := tf.origin / UNIT + tf.basis.x * lat_try
+					var ch := _ground_ray(cand, Vector3.DOWN)
+					if not ch.is_empty() and (float(ch.dist) - RAY_SKIN) < 1000.0:
+						var cm := terrain_mesh
+						if cm < 0 or (track.mesh_reaction[cm] & 0x4000) == 0:
+							old = cand
+							hit = ch
+							var f3 := -tf.basis.z
+							yaw = rad_to_deg(atan2(-f3.x, -f3.z))
+							nose = rad_to_deg(asin(clampf(f3.y, -1.0, 1.0)))
+							_basis_3d = tf.basis.orthonormalized()
+							position_prev = old
+							on_void = false
+							break
+			if not on_void:
 				ground_dist = float(hit.dist) - RAY_SKIN
-				if ground_dist < 1000.0:
-					var normal: Vector3 = hit.normal
-					up = -normal if normal.dot(Vector3.DOWN) > 0.0 else normal
-					old.y += stats.hover_height - ground_dist
-					ground_dist = stats.hover_height
-					_grid_floor_found = true
+				var normal: Vector3 = hit.normal
+				up = -normal if normal.dot(Vector3.DOWN) > 0.0 else normal
+				old.y += stats.hover_height - ground_dist
+				ground_dist = stats.hover_height
+				_grid_floor_found = true
 		position_prev = old
 		fall_velocity = 0.0
 		speed_value = 0.0
@@ -646,7 +665,7 @@ func _control(dt: float) -> void:
 # swrRace_BoostCharge 0x46bd20: 0 idle, 1 charging, 2 ready. State 0/1 need boost or
 # throttle > 0.6 and pitch > 0.7 (strict); state 2 allows exactly 0.7 and fires on boost.
 func _boost_charge(dt: float) -> bool:
-	if speed_value <= stats.max_speed * 0.75 or exploding or invincible or respawn_pending or finished or boosting or zon:
+	if speed_value <= stats.max_speed * 0.75 or exploding or invincible or respawn_pending or finished or boosting:
 		boost_state = 0
 		return false
 	var boost_held := inp.boost or inp.throttle > 0.6
@@ -779,7 +798,7 @@ func _repair(dt: float) -> void:
 # side or below 200; eases at 3.2/s and halves once it is back under 0.1. The player also keeps
 # sound 0x4b (pitch 0.5) looping while a roll button is held on a magnet surface (swrRace.c 3170).
 func _tilt(dt: float, damaged: int) -> void:
-	var b := float(inp.roll) if controller is PodController.Player else (1.0 if on_side else 0.0)
+	var b := float(inp.roll) if inp.roll != 0 else (0.0 if controller is PodController.Player else (1.0 if on_side else 0.0))
 	if controller is PodController.Player and inp.roll != 0 and magnet:
 		Sfx.keep(0x4b, 7, 0.5, 1.0)
 	if damaged or speed_value < 200.0:
@@ -968,6 +987,8 @@ func _wall_sphere(pos: Vector3) -> Vector3:
 			return pos
 	_ray_q.collision_mask = mask
 	var fwd := _forward()
+	var rx := _basis_3d.x.normalized()
+	var ry := _basis_3d.y.normalized()
 	var ray_n := 14 if zon else 16
 	for pass_i in 2:
 		var push := Vector3.ZERO
@@ -979,14 +1000,14 @@ func _wall_sphere(pos: Vector3) -> Vector3:
 				dir = Vector3(cos(a), 0.0, sin(a))
 			elif k < 8:
 				var a := k * TAU / 8.0
-				dir = Vector3(cos(a), 0.0, sin(a))
+				dir = rx * cos(a) + ry * sin(a)
 			elif k == 8:
-				dir = Vector3.UP
+				dir = fwd
 			elif k == 9:
-				dir = Vector3.DOWN
+				dir = -fwd
 			else:
 				var a := (k - 10) * TAU / 4.0
-				dir = Vector3(cos(a) * 0.7071, 0.7071 if (k % 2 == 0) else -0.7071, sin(a) * 0.7071)
+				dir = (rx * cos(a) + ry * sin(a)) * 0.7071 + fwd * 0.7071
 			_ray_q.from = pos * UNIT
 			_ray_q.to = (pos + dir * r) * UNIT
 			var hit := space.intersect_ray(_ray_q)
@@ -1451,11 +1472,13 @@ func _wall_collision(delta: Vector3, dt: float) -> void:
 	var n := h / l
 	var fwd := _forward()
 	var fwd_dot := n.dot(fwd)
+	var n3 := delta / dl if dl > 1e-6 else n
+	var fwd_dot_3d := n3.dot(fwd)
 	var grav := -up if zon else Vector3.DOWN
 	var side_vec := grav.cross(fwd)
 	var side_dot := side_vec.normalized().dot(n) if side_vec.length_squared() > 1e-12 else 0.0
-	var impact := f * fwd_dot * fwd_dot
-	var head_on := impact > 0.7
+	var impact := minf(f, 1.0) * fwd_dot_3d * fwd_dot_3d if zon else f * fwd_dot * fwd_dot
+	var head_on := (impact > 0.7 and fwd_dot_3d < -0.5) if zon else (impact > 0.7)
 	if head_on:
 		throttle_settled = false
 		# 0x479b19: only arm the 0.1 s cooldown when RESPAWN/DEAD/RESPAWN_PENDING
@@ -1474,7 +1497,7 @@ func _wall_collision(delta: Vector3, dt: float) -> void:
 		tm *= f * -150.0
 	turn_modifier = tm
 
-	if impact > 0.0 and speed_value > 100.0 and (not zon or impact > 0.35):
+	if impact > 0.0 and speed_value > 100.0 and (not zon or (impact > 0.35 and fwd_dot_3d < -0.5)):
 		accel_thrust *= _decel(50.0, dt)
 		if impact > 0.05:
 			speed_cut = true
@@ -1827,7 +1850,9 @@ func place_at_grid(slot: int, count: int) -> void:
 	if over > 0:
 		size -= over
 	var t := track.frame_at(0.0)
-	t.origin += (t.basis.z * (100.0 + 30.0 * row) + t.basis.x * (20.0 * slot - 10.0 * (size - 1))) * UNIT
+	_grid_back = 100.0 + 30.0 * row
+	_grid_lat = 20.0 * slot - 10.0 * (size - 1)
+	t.origin += (t.basis.z * _grid_back + t.basis.x * _grid_lat) * UNIT
 	_place(t)
 	# The grid lies behind the line: the cursor starts on node 0, so the first pass isn't a lap.
 	if cursor:

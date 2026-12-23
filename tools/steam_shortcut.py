@@ -233,6 +233,10 @@ def _find_godot_binary(target: Path, godot_exe: Path | None = None) -> Path | No
     if godot_exe is not None and godot_exe.is_file():
         return godot_exe
     candidates = [
+        target / "engine" / "patcher",
+        target / "engine" / "patcher.exe",
+        target / "engine" / "SWE1R-Godot-Runtime",
+        target / "engine" / "SWE1R-Godot-Runtime.exe",
         target / "engine" / "Godot_v4.7.2-stable_linux.x86_64",
         target / ".runtime" / "Godot_v4.7.2-stable_linux.x86_64",
         target / "engine" / "Godot_v4.7.2-stable_win64_console.exe",
@@ -306,6 +310,40 @@ def _download_artwork(urls: tuple[str, ...], dst: Path) -> bool:
     return False
 
 
+def _ensure_patcher_pck_binary(godot_bin: Path | None) -> Path | None:
+    if godot_bin is None or not godot_bin.is_file():
+        return godot_bin
+    patcher_pck = godot_bin.with_name("patcher.pck")
+    if not patcher_pck.is_file():
+        return godot_bin
+    if godot_bin.stem in ("SWE1R-Godot-Runtime", "game"):
+        alias = godot_bin.with_name("patcher" + godot_bin.suffix)
+        if not alias.is_file():
+            try:
+                os.link(godot_bin, alias)
+            except FileExistsError:
+                pass
+            except OSError:
+                tmp = godot_bin.with_name(f".{alias.name}.tmp-{os.getpid()}")
+                try:
+                    shutil.copy2(godot_bin, tmp)
+                    os.replace(tmp, alias)
+                finally:
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+            if os.name != "nt" and alias.is_file():
+                try:
+                    alias.chmod(0o755)
+                except OSError:
+                    pass
+        if alias.is_file():
+            return alias
+    return godot_bin
+
+
 def _compose_or_copy(
     src: Path,
     dst: Path,
@@ -318,32 +356,50 @@ def _compose_or_copy(
     allow_raw_copy: bool = True,
 ) -> bool:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if godot_bin is not None and compose_gd.is_file() and badge_png.is_file():
-        cmd = [
-            str(godot_bin),
-            "--headless",
-            "--script", str(compose_gd),
-            "--",
-            f"--src={src}",
-            f"--badge={badge_png}",
-            f"--out={dst}",
-            f"--corner={corner}",
-            f"--frac={frac}",
-            f"--margin={margin}",
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
-                return True
-        except (OSError, subprocess.SubprocessError):
-            pass
+    runner_bin = _ensure_patcher_pck_binary(godot_bin)
+    if runner_bin is not None and badge_png.is_file():
+        is_pck = runner_bin.with_suffix(".pck").is_file()
+        cmd: list[str] | None = None
+        if is_pck:
+            cmd = [
+                str(runner_bin),
+                "--headless",
+                "--",
+                "--compose-artwork",
+                f"--src={src}",
+                f"--badge={badge_png}",
+                f"--out={dst}",
+                f"--corner={corner}",
+                f"--frac={frac}",
+                f"--margin={margin}",
+            ]
+        elif compose_gd.is_file():
+            cmd = [
+                str(runner_bin),
+                "--headless",
+                "--script", str(compose_gd),
+                "--",
+                f"--src={src}",
+                f"--badge={badge_png}",
+                f"--out={dst}",
+                f"--corner={corner}",
+                f"--frac={frac}",
+                f"--margin={margin}",
+            ]
+        if cmd is not None:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
     if allow_raw_copy:
         shutil.copy2(src, dst)
         return True

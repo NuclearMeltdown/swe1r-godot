@@ -44,6 +44,8 @@ const V_HD_MODELS := 90006
 const V_HD_UI := 90007
 const V_TEX_FILTER := 90008
 const V_BLOOM := 90009
+const V_MOTION_BLUR := 90010
+const V_COCKPIT_COMFORT := 90011
 # audio page: sliders and boxes -> Controls.audio key (hi-res 10052 stays hidden)
 const A_SLIDERS := {10046: "sfx", 10047: "music", 10048: "gain", 90002: "master"}
 const A_MASTER_LABEL := 90003   # a copy of the effects slider and its label beside the sound-system box
@@ -107,13 +109,17 @@ func _opened(page: int) -> void:
 			hd_y += 30
 			pc.clone(10043, V_BLOOM, hd_y, 300)
 			hd_y += 30
+			pc.clone(10043, V_MOTION_BLUR, hd_y, 300)
+			hd_y += 30
+			pc.clone(10043, V_COCKPIT_COMFORT, hd_y, 300)
+			hd_y += 30
 			if OrigModel.has_hd_models():
 				pc.clone(10043, V_HD_MODELS, hd_y, 300)
 				hd_y += 30
 			if Ui320.has_hd_ui():
 				pc.clone(10043, V_HD_UI, hd_y, 300)
 				hd_y += 30
-			for id: int in [V_RES, V_FPS, V_ASPECT, V_QUALITY, V_TEX_FILTER, V_BLOOM]:
+			for id: int in [V_RES, V_FPS, V_ASPECT, V_QUALITY, V_TEX_FILTER, V_BLOOM, V_MOTION_BLUR]:
 				pc.spin_ids[id] = true
 				pc.box_off[id] = true
 				pc.dropdown_ids[id] = true
@@ -222,6 +228,8 @@ func _defaults(page: int) -> void:
 			Controls.graphics_quality = 1
 			Controls.texture_filter = 2
 			Controls.bloom = 100
+			Controls.motion_blur = 0 if (OS.get_environment("SteamDeck") == "1" or OS.get_cmdline_user_args().has("--steam-deck")) else 1
+			Controls.cockpit_comfort = false
 			Controls.hd_models = true
 			Controls.hd_ui = true
 			Controls.apply_video()
@@ -322,6 +330,15 @@ func _edit(page: int, id: int, kind: String) -> void:
 					if bi < 0:
 						bi = b.find(100)
 					Controls.bloom = b[pc.popup.sel if kind == "pick" else posmod(bi + d, b.size())]
+				V_MOTION_BLUR:
+					if kind == "press":
+						pc.open_popup(id, _motion_blur_names(), clampi(Controls.motion_blur, 0, Controls.MOTION_BLUR_MODES.size() - 1))
+						return
+					Controls.motion_blur = pc.popup.sel if kind == "pick" else posmod(Controls.motion_blur + d, Controls.MOTION_BLUR_MODES.size())
+				V_COCKPIT_COMFORT:
+					if kind != "press":
+						return
+					Controls.cockpit_comfort = pc.checked[id]
 				_:
 					return
 			Controls.apply_video()
@@ -452,9 +469,12 @@ func _refresh(page: int) -> void:
 			pc.texts[V_QUALITY] = Ui320.own("QUALITY  ","QUALITÄT  ")+_quality_names()[Controls.graphics_quality]
 			pc.texts[V_TEX_FILTER] = Ui320.own("TEXTURE FILTER  ","TEXTURFILTER  ")+_tex_filter_names()[clampi(Controls.texture_filter, 0, 2)]
 			pc.texts[V_BLOOM] = "BLOOM  " + _bloom_name(Controls.bloom)
+			pc.texts[V_MOTION_BLUR] = Ui320.own("MOTION BLUR  ", "BEWEGUNGSUNSCHÄRFE  ") + _motion_blur_names()[clampi(Controls.motion_blur, 0, 3)]
+			pc.texts[V_COCKPIT_COMFORT] = Ui320.own("COCKPIT COMFORT", "COCKPIT-KOMFORT")
 			pc.checked[V_FULL] = Controls.fullscreen
 			pc.checked[V_VSYNC] = Controls.vsync
 			pc.checked[V_LENS] = Controls.lensflare
+			pc.checked[V_COCKPIT_COMFORT] = Controls.cockpit_comfort
 			if OrigModel.has_hd_models():
 				pc.texts[V_HD_MODELS] = Ui320.own("HD POD MODELS","HD-POD-MODELLE")
 				pc.checked[V_HD_MODELS] = Controls.hd_models
@@ -507,6 +527,15 @@ static func _tex_filter_names() -> PackedStringArray:
 
 static func _bloom_name(v: int) -> String:
 	return Ui320.own("OFF", "AUS") if v <= 0 else str(v)
+
+
+static func _motion_blur_names() -> PackedStringArray:
+	return PackedStringArray([
+		Ui320.own("OFF", "AUS"),
+		Ui320.own("LOW", "NIEDRIG"),
+		Ui320.own("MEDIUM", "MITTEL"),
+		Ui320.own("HIGH", "HOCH"),
+	])
 
 
 static func _pad_preset_names() -> PackedStringArray:
@@ -583,34 +612,77 @@ func _draw_pad_map(ui: PcUi, k: Vector2) -> void:
 	ui.draw_colored_polygon(body_pts, c_body)
 	ui.draw_polyline(body_pts, c_line, 1.6 * k.x, true)
 
-	# Thumbsticks, D-pad, center buttons, ABXY diamond
+	# Thumbsticks, D-pad, center buttons, face buttons (symmetrical for PlayStation/DualSense)
+	var ps := Controls.is_playstation_pad()
+	var ds5 := Controls.active_pad_style() == "ds5"
 	var rs_roll := Controls.right_stick_bound_to_gameplay()
 	var lb_look := rs_roll and Controls.shoulders_free_for_look()
-	var ls_c := Vector2(422, 245)
-	var rs_c := Vector2(479, 266)
-	var dpad_c := Vector2(440, 266)
+	var ls_c := Vector2(442, 267) if ps else Vector2(422, 245)
+	var rs_c := Vector2(478, 267) if ps else Vector2(479, 266)
+	var dpad_c := Vector2(422, 245) if ps else Vector2(440, 266)
 	for st: Array in [[ls_c, c_line], [rs_c, c_gold if not rs_roll else c_line]]:
 		var sc: Vector2 = st[0]
 		var scol: Color = st[1]
-		ui.draw_circle(sc * k, 10.5 * k.x, Color8(6, 22, 34))
-		ui.draw_arc(sc * k, 10.5 * k.x, 0.0, TAU, 24, scol, 1.3 * k.x, true)
-		ui.draw_circle(sc * k, 5.2 * k.x, Color8(26, 78, 98))
+		ui.draw_circle(sc * k, (9.5 if ps else 10.5) * k.x, Color8(6, 22, 34))
+		ui.draw_arc(sc * k, (9.5 if ps else 10.5) * k.x, 0.0, TAU, 24, scol, 1.3 * k.x, true)
+		ui.draw_circle(sc * k, (4.8 if ps else 5.2) * k.x, Color8(26, 78, 98))
 
 	ui.draw_rect(Rect2(Vector2(dpad_c.x - 7.5, dpad_c.y - 2.5) * k, Vector2(15, 5) * k), c_line, false, 1.1 * k.x)
 	ui.draw_rect(Rect2(Vector2(dpad_c.x - 2.5, dpad_c.y - 7.5) * k, Vector2(5, 15) * k), c_line, false, 1.1 * k.x)
-	ui.draw_rect(Rect2(Vector2(451, 241) * k, Vector2(6, 4) * k), c_wire, false, 1.0 * k.x)
-	ui.draw_rect(Rect2(Vector2(463, 241) * k, Vector2(6, 4) * k), c_wire, false, 1.0 * k.x)
+	if ps:
+		var tp := Rect2(444, 229, 32, 18)
+		ui.draw_rect(Rect2(tp.position * k, tp.size * k), Color8(6, 22, 34))
+		ui.draw_rect(Rect2(tp.position * k, tp.size * k), c_line, false, 1.1 * k.x)
+		if ds5:
+			var glow := Color(0.25, 0.72, 1.0, 0.95)
+			ui.draw_rect(Rect2(Vector2(443, 230) * k, Vector2(2.2, 16) * k), glow)
+			ui.draw_rect(Rect2(Vector2(474.8, 230) * k, Vector2(2.2, 16) * k), glow)
+		ui.draw_rect(Rect2(Vector2(438, 231) * k, Vector2(3, 6) * k), c_wire, false, 1.0 * k.x)
+		ui.draw_rect(Rect2(Vector2(479, 231) * k, Vector2(3, 6) * k), c_wire, false, 1.0 * k.x)
+		ui.draw_circle(Vector2(460, 255) * k, 2.2 * k.x, c_wire)
+	else:
+		ui.draw_rect(Rect2(Vector2(451, 241) * k, Vector2(6, 4) * k), c_wire, false, 1.0 * k.x)
+		ui.draw_rect(Rect2(Vector2(463, 241) * k, Vector2(6, 4) * k), c_wire, false, 1.0 * k.x)
 
 	var face_c := Vector2(498, 245)
-	var btns := [
-		[Vector2(0, -8.5), Color8(245, 200, 56)],   # Y
-		[Vector2(8.5, 0), Color8(240, 96, 84)],     # B
-		[Vector2(0, 8.5), Color8(84, 225, 130)],    # A
-		[Vector2(-8.5, 0), Color8(80, 195, 250)],   # X
-	]
-	for b_info: Array in btns:
-		var bp := face_c + (b_info[0] as Vector2)
-		ui.draw_circle(bp * k, 4.0 * k.x, b_info[1])
+	if ps:
+		var ps_btns := [
+			[Vector2(0, -8.5), Color8(72, 218, 152), 0],   # Triangle
+			[Vector2(8.5, 0), Color8(245, 96, 92), 1],     # Circle
+			[Vector2(0, 8.5), Color8(92, 165, 255), 2],    # Cross
+			[Vector2(-8.5, 0), Color8(232, 130, 215), 3],  # Square
+		]
+		for b_info: Array in ps_btns:
+			var bp := face_c + (b_info[0] as Vector2)
+			var col: Color = b_info[1]
+			ui.draw_circle(bp * k, 4.2 * k.x, Color8(14, 34, 46))
+			ui.draw_arc(bp * k, 4.2 * k.x, 0.0, TAU, 16, col, 1.0 * k.x, true)
+			match int(b_info[2]):
+				0:
+					var tri := PackedVector2Array([
+						(bp + Vector2(0, -2.4)) * k,
+						(bp + Vector2(2.3, 1.8)) * k,
+						(bp + Vector2(-2.3, 1.8)) * k,
+						(bp + Vector2(0, -2.4)) * k,
+					])
+					ui.draw_polyline(tri, col, 1.1 * k.x, true)
+				1:
+					ui.draw_arc(bp * k, 2.2 * k.x, 0.0, TAU, 16, col, 1.1 * k.x, true)
+				2:
+					ui.draw_line((bp + Vector2(-2.0, -2.0)) * k, (bp + Vector2(2.0, 2.0)) * k, col, 1.1 * k.x, true)
+					ui.draw_line((bp + Vector2(2.0, -2.0)) * k, (bp + Vector2(-2.0, 2.0)) * k, col, 1.1 * k.x, true)
+				3:
+					ui.draw_rect(Rect2((bp - Vector2(1.9, 1.9)) * k, Vector2(3.8, 3.8) * k), col, false, 1.1 * k.x)
+	else:
+		var btns := [
+			[Vector2(0, -8.5), Color8(245, 200, 56)],   # Y
+			[Vector2(8.5, 0), Color8(240, 96, 84)],     # B
+			[Vector2(0, 8.5), Color8(84, 225, 130)],    # A
+			[Vector2(-8.5, 0), Color8(80, 195, 250)],   # X
+		]
+		for b_info: Array in btns:
+			var bp := face_c + (b_info[0] as Vector2)
+			ui.draw_circle(bp * k, 4.0 * k.x, b_info[1])
 
 	if lb_look:
 		ui.draw_rect(Rect2(lb_r.position * k, lb_r.size * k), c_gold, false, 1.4 * k.x)
@@ -632,21 +704,30 @@ func _draw_pad_map(ui: PcUi, k: Vector2) -> void:
 	var ls_click := _bound_for_button(JOY_BUTTON_LEFT_STICK)
 	var rs_click := _bound_for_button(JOY_BUTTON_RIGHT_STICK)
 
-	ui._text640(300, 152, "LT:" + lt_act, c_txt, 0, k)
-	wire.call([Vector2(300 + ui.string_width("LT:" + lt_act, fd) + 3, 158), Vector2(419, 158), Vector2(419, 206)])
+	var l2_lbl := ("L2:" if ps else "LT:") + lt_act
+	ui._text640(300, 152, l2_lbl, c_txt, 0, k)
+	wire.call([Vector2(300 + ui.string_width(l2_lbl, fd) + 3, 158), Vector2(419, 158), Vector2(419, 206)])
 
+	var l1_lbl := ("L1:" if ps else "LB:") + lb_act
 	var lb_col := c_gold if lb_look else c_txt
-	ui._text640(300, 178, "LB:" + lb_act, lb_col, 0, k)
-	wire.call([Vector2(300 + ui.string_width("LB:" + lb_act, fd) + 3, 184), Vector2(408, 184), Vector2(412, 217)], lb_col if lb_look else c_wire)
+	ui._text640(300, 178, l1_lbl, lb_col, 0, k)
+	wire.call([Vector2(300 + ui.string_width(l1_lbl, fd) + 3, 184), Vector2(408, 184), Vector2(412, 217)], lb_col if lb_look else c_wire)
 
 	var ls_txt := "LS:" + Ui320.own("STEER", "LENK")
-	ui._text640(300, 238, ls_txt, c_txt, 0, k)
-	wire.call([Vector2(300 + ui.string_width(ls_txt, fd) + 3, 245), Vector2(411, 245)])
-	ui._text640(300, 253, "LS BTN:" + ls_click, c_dim, 0, k)
-
 	var dp_txt := "DP:" + dpad_act
-	ui._text640(300, 294, dp_txt, c_txt, 0, k)
-	wire.call([Vector2(300 + ui.string_width(dp_txt, fd) + 3, 300), Vector2(440, 300), Vector2(440, 274)])
+	var ls_btn_lbl := ("L3 BTN:" if ps else "LS BTN:") + ls_click
+	if ps:
+		ui._text640(300, 238, dp_txt, c_txt, 0, k)
+		wire.call([Vector2(300 + ui.string_width(dp_txt, fd) + 3, 245), Vector2(414, 245)])
+		ui._text640(300, 266, ls_txt, c_txt, 0, k)
+		wire.call([Vector2(300 + ui.string_width(ls_txt, fd) + 3, 273), Vector2(430, 273), Vector2(434, 270)])
+		ui._text640(300, 281, ls_btn_lbl, c_dim, 0, k)
+	else:
+		ui._text640(300, 238, ls_txt, c_txt, 0, k)
+		wire.call([Vector2(300 + ui.string_width(ls_txt, fd) + 3, 245), Vector2(411, 245)])
+		ui._text640(300, 253, ls_btn_lbl, c_dim, 0, k)
+		ui._text640(300, 294, dp_txt, c_txt, 0, k)
+		wire.call([Vector2(300 + ui.string_width(dp_txt, fd) + 3, 300), Vector2(440, 300), Vector2(440, 274)])
 
 	# Right margin callouts (right-aligned at x = 620)
 	var draw_r := func(y: float, txt: String, col: Color, target: Array) -> void:
@@ -655,22 +736,25 @@ func _draw_pad_map(ui: PcUi, k: Vector2) -> void:
 		var pts: Array = [Vector2(620 - tw - 4, y + 6)] + target
 		wire.call(pts, col if col == c_gold else c_wire)
 
-	draw_r.call(152, rt_act + ":RT", c_txt, [Vector2(501, 158), Vector2(501, 206)])
-	draw_r.call(178, rb_act + ":RB", c_gold if lb_look else c_txt, [Vector2(512, 184), Vector2(508, 217)])
-	draw_r.call(214, _bound_for_button(JOY_BUTTON_Y) + ":Y", c_txt, [Vector2(524, 220), Vector2(498, 234)])
-	draw_r.call(238, _bound_for_button(JOY_BUTTON_B) + ":B", c_txt, [Vector2(508, 244)])
-	draw_r.call(262, _bound_for_button(JOY_BUTTON_A) + ":A", c_txt, [Vector2(522, 268), Vector2(500, 256)])
-	draw_r.call(286, _bound_for_button(JOY_BUTTON_X) + ":X", c_txt, [Vector2(512, 292), Vector2(490, 249)])
+	draw_r.call(152, rt_act + (":R2" if ps else ":RT"), c_txt, [Vector2(501, 158), Vector2(501, 206)])
+	draw_r.call(178, rb_act + (":R1" if ps else ":RB"), c_gold if lb_look else c_txt, [Vector2(512, 184), Vector2(508, 217)])
+	draw_r.call(214, _bound_for_button(JOY_BUTTON_Y) + (":TRI" if ps else ":Y"), c_txt, [Vector2(524, 220), Vector2(498, 234)])
+	draw_r.call(238, _bound_for_button(JOY_BUTTON_B) + (":CIR" if ps else ":B"), c_txt, [Vector2(508, 244)])
+	draw_r.call(262, _bound_for_button(JOY_BUTTON_A) + (":X" if ps else ":A"), c_txt, [Vector2(522, 268), Vector2(500, 256)])
+	draw_r.call(286, _bound_for_button(JOY_BUTTON_X) + (":SQ" if ps else ":X"), c_txt, [Vector2(512, 292), Vector2(490, 249)])
 
 	# Bottom summary for Right Stick & shoulder look state
-	wire.call([Vector2(479, 277), Vector2(479, 316), Vector2(460, 316), Vector2(460, 323)], c_gold)
+	wire.call([Vector2(rs_c.x, 277), Vector2(rs_c.x, 316), Vector2(460, 316), Vector2(460, 323)], c_gold)
 	var rs_label := ("RS:" + Ui320.own("ROLL L/R", "ROLLEN")) if rs_roll else ("RS:" + Ui320.own("FREE LOOK", "FREIE KAM"))
-	var rs_full := rs_label + "  /  RS BTN:" + rs_click
+	var rs_full := rs_label + "  /  " + ("R3 BTN:" if ps else "RS BTN:") + rs_click
 	var rw := ui.string_width(rs_full, fd)
 	ui._text640(460 - rw * 0.5, 326, rs_full, c_gold, 0, k)
 
-	var hint := Ui320.own("LB/RB: LOOK L/R  /  RS: ROLL  /  LB+RB: BACK", "LB/RB: BLICK L/R  /  RS: ROLLEN  /  LB+RB: RUECK") if lb_look \
+	var hint_look := Ui320.own("L1/R1: LOOK L/R  /  RS: ROLL  /  L1+R1: BACK", "L1/R1: BLICK L/R  /  RS: ROLLEN  /  L1+R1: RUECK") if ps \
+			else Ui320.own("LB/RB: LOOK L/R  /  RS: ROLL  /  LB+RB: BACK", "LB/RB: BLICK L/R  /  RS: ROLLEN  /  LB+RB: RUECK")
+	var hint_roll := Ui320.own("L1/R1: ROLL  /  RS: FREE LOOK", "L1/R1: ROLLEN  /  RS: FREIE KAM.") if ps \
 			else Ui320.own("LB/RB: ROLL  /  RS: FREE LOOK", "LB/RB: ROLLEN  /  RS: FREIE KAM.")
+	var hint := hint_look if lb_look else hint_roll
 	var hw := ui.string_width(hint, fd)
 	ui._text640(460 - hw * 0.5, 349, hint, c_dim, 0, k)
 

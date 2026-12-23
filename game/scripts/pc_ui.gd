@@ -99,17 +99,18 @@ func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_PASS
 	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	if _root.is_empty():
-		_root = JSON.parse_string(FileAccess.get_file_as_string("res://data/ui_pc.json"))
+		_root = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("ui_pc.json")))
 		_wrap16(_root)
-		for f in DirAccess.get_files_at("res://data/ui_images"):
+		var ui_img_dir := DataPaths.path("ui_images")
+		for f in DirAccess.get_files_at(ui_img_dir):
 			if f.get_extension().to_lower() == "tga":
-				_tga_paths[f.get_basename().to_lower()] = "res://data/ui_images/" + f
+				_tga_paths[f.get_basename().to_lower()] = ui_img_dir.path_join(f)
 		_scan_hd_tgas()
 
 
 static func _scan_hd_tgas() -> void:
 	_hd_tga_paths.clear()
-	var dir := "res://data/hd/ui_images"
+	var dir := DataPaths.path("hd/ui_images")
 	if not DirAccess.dir_exists_absolute(dir):
 		return
 	for f in DirAccess.get_files_at(dir):

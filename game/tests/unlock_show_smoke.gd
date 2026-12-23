@@ -34,12 +34,40 @@ func _ready() -> void:
 	h._unlock_show(0.01)
 	check(h.show_moved,"Unlock camera must pan after the first two seconds")
 	check(h._cam_to.origin.distance_to(h._orig(Hangar.SHOW_EYE+Vector3(500,0,0))) < 0.01,"Unlock camera must pan 500 units sideways")
+	check(h._at_to.distance_to(Vector3.ZERO) < 0.01,"Unlock camera must pivot focus to origin after 2 s")
 	check(h.show_t < 10.0,"Unlock show must keep running after the pan")
+	var shadow_mesh: MeshInstance3D = null
+	for m in h._pod_models:
+		if m is OrigModel:
+			var sh: Node3D = (m as OrigModel).part(62)
+			if sh != null:
+				for child in sh.find_children("*", "MeshInstance3D", true, false):
+					if (child as MeshInstance3D).mesh != null:
+						shadow_mesh = child as MeshInstance3D
+						break
+		if shadow_mesh != null:
+			break
+	if shadow_mesh != null:
+		var z0 := shadow_mesh.position.z
+		for _i in 4:
+			h._unlock_show(0.1)
+		check(is_equal_approx(shadow_mesh.position.z, z0), "Unlock show shadow mesh must not float upward per frame")
 	Sfx._process(0.016)
 	var menu_playing := false
 	for i in Sfx.VOICES:
 		if Sfx._ids[i] == Sfx.MENU_THEME and Sfx._players[i].playing:
 			menu_playing = true
 	check(not menu_playing,"Unlock show must not play the menu theme")
+	h._unlock_show(12.0)
+	check(h._pending == [Hangar.RESULTS, Hangar.ROOM_CANTINA], "Unlock show exit must fade back to RESULTS in Cantina")
+	h.set_state(h._pending[0], h._pending[1])
+	h._pending.clear()
+	check(h.state == Hangar.RESULTS and h.room == Hangar.ROOM_CANTINA, "Returning from unlock show must enter Cantina")
+	GameState.demo = PackedInt32Array()
+	h._after_results()
+	if not h._pending.is_empty():
+		h.set_state(h._pending[0], h._pending[1])
+		h._pending.clear()
+	check(h.state == Hangar.PLANET and h.room == Hangar.ROOM_CANTINA, "Track select after unlock must stay in Cantina")
 	print("FAIL unlock show" if failed else "PASS unlock show 12 s / 100 per s / camera pan / no menu theme")
 	get_tree().quit(1 if failed else 0)

@@ -153,7 +153,7 @@ func _ready() -> void:
 	add_child(_main)
 	add_child(_thr)
 	if _ambient.is_empty():
-		var a: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/sounds/ambient.json"))
+		var a: Variant = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("sounds/ambient.json")))
 		if a is Dictionary:
 			_ambient = a
 	if planet >= 0 and not _ambient.is_empty():
@@ -246,6 +246,18 @@ func _local(dt: float) -> void:
 		_fade = minf(_fade + dt, 1.0)
 	if _gear > g and not silent:
 		Sfx.play(0x7a, 6, _pitch_base * (randf() * 0.1 + 0.15), (randf() * 0.3 + 0.5) * PLAYER_GAIN)
+	if not pod.locked:
+		if pod.dead or pod.exploding or pod.out:
+			Controls.set_pad_light(Color(1.0, 0.05, 0.02))
+		elif pod.heat < 25.0:
+			var blink := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.018)
+			Controls.set_pad_light(Color(0.30, 0.03, 0.0).lerp(Color(1.0, 0.14, 0.02), blink))
+		elif pod.repairing:
+			Controls.set_pad_light(Color(0.08, 0.95, 0.82))
+		elif pod.boosting:
+			Controls.set_pad_light(Color(1.0, 0.60, 0.06))
+		else:
+			Controls.set_pad_light(Color(0.10, 0.45, 0.95).lerp(Color(0.75, 0.25, 1.0), clampf(r, 0.0, 1.0)))
 
 
 func _other(dt: float = 1.0 / Pod.FRAME_RATE) -> void:
@@ -450,7 +462,10 @@ func _scrapes(dt: float) -> void:
 		if _scrape_voices.size() < SCRAPE_VOICES:
 			var nv := AudioStreamPlayer3D.new()
 			nv.bus = &"Sfx3D"
-			get_tree().current_scene.add_child(nv)
+			var host := get_tree().current_scene
+			if host == null:
+				host = get_tree().root
+			host.add_child(nv)
 			_scrape_voices.append(nv)
 			_scrape_owners.append(null)
 			slot = _scrape_voices.size() - 1

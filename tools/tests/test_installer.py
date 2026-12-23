@@ -2,7 +2,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -463,6 +466,124 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(events[-1]["clip_name"], "PlanetA")
         self.assertEqual(events[-1]["clip_percent"], 100)
         self.assertEqual(events[-1]["percent"], 100)
+
+    def test_release_runtime_pck_status_and_artwork_invocation(self):
+        import package_release as pr
+        self.assertEqual(pr.ARCHIVE_REMAP.get("tools/build/packs/game.pck"), "engine/game.pck")
+        self.assertEqual(pr.ARCHIVE_REMAP.get("tools/build/packs/patcher.pck"), "engine/patcher.pck")
+        self.assertEqual(
+            pr.ARCHIVE_REMAP.get("engine/editor_data/export_templates/4.7.2.stable/windows_release_x86_64.exe"),
+            "engine/SWE1R-Godot-Runtime.exe",
+        )
+        self.assertNotIn("engine/Godot_v4.7.2-stable_win64.exe", pr.WIN_ENGINE_FILES)
+
+        port = self.root / "pck_port"
+        (port / "game" / "data" / "tracks" / "24").mkdir(parents=True)
+        (port / "game" / "data" / "setup.json").write_text('{"edition":"steam"}', encoding="utf-8")
+        (port / "game" / "data" / "tracks/24/track.json").write_text("{}", encoding="utf-8")
+        (port / "engine").mkdir(parents=True)
+        (port / "engine" / "game.pck").write_bytes(b"GDPC")
+        (port / "engine" / "patcher.pck").write_bytes(b"GDPC")
+        rt = port / "engine" / "SWE1R-Godot-Runtime.exe"
+        rt.write_bytes(b"MZ")
+
+        st = installer.install_status(port)
+        self.assertTrue(st["installed"])
+        self.assertTrue(st["godot_ready"])
+        self.assertEqual(steam_shortcut._find_godot_binary(port), rt)
+
+        badge = self.root / "badge.png"
+        badge.write_bytes(b"png")
+        src = self.root / "src.jpg"
+        src.write_bytes(b"jpg")
+        dst = self.root / "out.png"
+
+        def _fake_run(cmd, **kwargs):
+            dst.write_bytes(b"badged-png")
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(steam_shortcut.subprocess, "run", side_effect=_fake_run) as mrun:
+            ok = steam_shortcut._compose_or_copy(src, dst, "bl", 0.16, 22, rt, self.root / "missing.gd", badge)
+        self.assertTrue(ok)
+        called = mrun.call_args[0][0]
+        self.assertTrue(called[0].endswith("patcher.exe"))
+        self.assertNotIn("--script", called)
+        self.assertIn("--compose-artwork", called)
+
+    def test_launcher_runtime_link_race_and_locked_stale_recovery(self):
+        lin_launcher = installer.ROOT / "SWE1R-Godot"
+        raw_lin = lin_launcher.read_bytes()
+        self.assertNotIn(b"\r\n", raw_lin)
+        lin_text = raw_lin.decode("utf-8")
+        self.assertIn('mv -f "$tmp" "$dst"', lin_text)
+
+        win_launcher = installer.ROOT / "tools" / "build" / "SWE1R-Godot.exe"
+        if os.name != "nt" or not win_launcher.is_file():
+            return
+        sys_root = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32"
+        whoami = sys_root / "whoami.exe"
+        ping = sys_root / "ping.exe"
+        if not (whoami.is_file() and ping.is_file()):
+            return
+
+        def _stage(name: str, runtime_src: Path) -> Path:
+            port = self.root / name
+            (port / "engine").mkdir(parents=True)
+            (port / "game" / "data").mkdir(parents=True)
+            (port / "game" / "data" / "setup.json").write_text('{"edition":"steam"}', encoding="utf-8")
+            shutil.copy2(win_launcher, port / "SWE1R-Godot.exe")
+            shutil.copy2(runtime_src, port / "engine" / "SWE1R-Godot-Runtime.exe")
+            (port / "engine" / "game.pck").write_bytes(b"GDPC")
+            (port / "engine" / "patcher.pck").write_bytes(b"GDPC")
+            return port
+
+        # Concurrent --play race must succeed cleanly without sharing-violation failure
+        p_race = _stage("win_race", whoami)
+        procs = [subprocess.Popen([str(p_race / "SWE1R-Godot.exe"), "--play"], cwd=str(p_race)) for _ in range(4)]
+        rcs = [p.wait(timeout=10) for p in procs]
+        self.assertEqual(rcs, [0, 0, 0, 0])
+        self.assertEqual(
+            (p_race / "engine" / "game.exe").stat().st_ino,
+            (p_race / "engine" / "SWE1R-Godot-Runtime.exe").stat().st_ino,
+        )
+
+        # Running stale game.exe must be moved aside and replaced, then cleaned up on next launch
+        p_stale = _stage("win_stale", whoami)
+        stale_game = p_stale / "engine" / "game.exe"
+        shutil.copy2(ping, stale_game)
+        running = subprocess.Popen(
+            [str(stale_game), "-n", "30", "127.0.0.1"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            res = subprocess.run([str(p_stale / "SWE1R-Godot.exe"), "--play"], cwd=str(p_stale), timeout=10)
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(
+                (p_stale / "engine" / "game.exe").stat().st_ino,
+                (p_stale / "engine" / "SWE1R-Godot-Runtime.exe").stat().st_ino,
+            )
+            self.assertTrue((p_stale / "engine" / ".game.exe.old").is_file())
+        finally:
+            running.terminate()
+            running.wait(timeout=5)
+        res2 = subprocess.run([str(p_stale / "SWE1R-Godot.exe"), "--play"], cwd=str(p_stale), timeout=10)
+        self.assertEqual(res2.returncode, 0)
+        self.assertFalse((p_stale / "engine" / ".game.exe.old").exists())
+
+        # Wait briefly for detached whoami.exe stub children to exit before TemporaryDirectory cleanup
+        import time
+        for check_path in (
+            p_race / "engine" / "game.exe",
+            p_race / "engine" / "SWE1R-Godot-Runtime.exe",
+            p_stale / "engine" / "game.exe",
+            p_stale / "engine" / "SWE1R-Godot-Runtime.exe",
+        ):
+            for _ in range(40):
+                try:
+                    check_path.unlink()
+                    break
+                except PermissionError:
+                    time.sleep(0.05)
 
 
 if __name__ == "__main__":

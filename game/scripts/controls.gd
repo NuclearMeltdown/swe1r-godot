@@ -71,6 +71,7 @@ const ASPECT_MODES := ["AUTO", "4:3", "16:9", "21:9", "16:10"]
 const QUALITY_MODES := ["STEAM DECK", "BALANCED", "HIGH"]
 const TEX_FILTERS := ["PIXELATED", "SMOOTH", "SHARP"]
 const BLOOM_LEVELS := [0, 25, 50, 75, 100, 125, 150]
+const MOTION_BLUR_MODES := ["OFF", "LOW", "MEDIUM", "HIGH"]
 const PAD_PRESETS := ["FREE LOOK", "ROLL STICK"]
 const MOUSE_HIDE_DELAY := 3.0
 const DEFAULT_RES := Vector2i(1600, 900)
@@ -79,8 +80,18 @@ const PAD_NAMES := {JOY_BUTTON_A: "A", JOY_BUTTON_B: "B", JOY_BUTTON_X: "X", JOY
 		JOY_BUTTON_START: "START", JOY_BUTTON_LEFT_STICK: "LS", JOY_BUTTON_RIGHT_STICK: "RS",
 		JOY_BUTTON_DPAD_UP: "UP", JOY_BUTTON_DPAD_DOWN: "DOWN", JOY_BUTTON_DPAD_LEFT: "LEFT",
 		JOY_BUTTON_DPAD_RIGHT: "RIGHT", JOY_BUTTON_GUIDE: "GUIDE"}
+const PAD_NAMES_PS := {JOY_BUTTON_A: "CROSS", JOY_BUTTON_B: "CIRCLE", JOY_BUTTON_X: "SQUARE", JOY_BUTTON_Y: "TRIANGLE",
+		JOY_BUTTON_LEFT_SHOULDER: "L1", JOY_BUTTON_RIGHT_SHOULDER: "R1", JOY_BUTTON_BACK: "CREATE",
+		JOY_BUTTON_START: "OPTIONS", JOY_BUTTON_LEFT_STICK: "L3", JOY_BUTTON_RIGHT_STICK: "R3",
+		JOY_BUTTON_DPAD_UP: "UP", JOY_BUTTON_DPAD_DOWN: "DOWN", JOY_BUTTON_DPAD_LEFT: "LEFT",
+		JOY_BUTTON_DPAD_RIGHT: "RIGHT", JOY_BUTTON_GUIDE: "PS",
+		JOY_BUTTON_MISC1: "MUTE", JOY_BUTTON_TOUCHPAD: "TOUCHPAD"}
 const AXIS_NAMES := ["LS LEFT", "LS RIGHT", "LS UP", "LS DOWN", "RS LEFT", "RS RIGHT", "RS UP",
 		"RS DOWN", "LT", "LT", "RT", "RT"]   # by axis * 2 + (value > 0)
+const AXIS_NAMES_PS := ["LS LEFT", "LS RIGHT", "LS UP", "LS DOWN", "RS LEFT", "RS RIGHT", "RS UP",
+		"RS DOWN", "L2", "L2", "R2", "R2"]
+const PAD_LIGHT_MENU := Color(0.10, 0.52, 0.96)
+static var _active_pad_device := -1
 
 ## The original's audio page (defaults 0x422100: effects 0xe1, music 0xc8 of 255); spatial and
 ## doppler are on here, the original starts with 3D off. Master is ours (the Master bus).
@@ -97,6 +108,8 @@ var aspect_mode := 0           # AUTO follows the window; fixed modes preserve t
 var graphics_quality := 1
 var texture_filter := 2          # 0 PIXELATED, 1 SMOOTH, 2 SHARP
 var bloom := 100                 # HDR glow intensity % (0..150)
+var motion_blur := 1             # 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH (Vulkan Forward+ Compute POST_SKY)
+var cockpit_comfort := false     # Motion-sickness stabilization for cockpit camera (false = dynamic swinging cockpit)
 var rumble := true
 var hd_models := true
 var hd_ui := true
@@ -119,10 +132,12 @@ var _rumble_cont: Dictionary = {}
 var _rumble_active := false
 var _mouse_idle := 0.0
 var _mouse_hidden := false
+var _pad_light_rgb := Vector3i(-1, -1, -1)
 
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	Input.joy_connection_changed.connect(_on_joy_connection_changed)
 	debug_bindings = OS.get_cmdline_user_args().has("--debug") or OS.get_cmdline_user_args().has("--test")
 	var sys_lang := OS.get_locale_language().left(2).to_lower()
 	language = sys_lang if Ui320.available_languages().has(sys_lang) else "en"
@@ -150,6 +165,7 @@ func _ready() -> void:
 		fps_cap = 90
 		aspect_mode = 4
 		graphics_quality = 0
+		motion_blur = 0
 	_load()
 	set_language(language)
 	set_audio_language(audio_language)
@@ -174,6 +190,11 @@ func _ready() -> void:
 			if tf >= 0: texture_filter = tf
 		if arg.begins_with("--bloom=") and arg.trim_prefix("--bloom=").is_valid_int():
 			bloom = clampi(arg.trim_prefix("--bloom=").to_int(), 0, 150)
+		if arg.begins_with("--motion-blur="):
+			var mb := MOTION_BLUR_MODES.find(arg.trim_prefix("--motion-blur=").to_upper())
+			if mb >= 0: motion_blur = mb
+		if arg == "--cockpit-comfort": cockpit_comfort = true
+		if arg == "--no-cockpit-comfort": cockpit_comfort = false
 		if arg.begins_with("--fps=") and arg.trim_prefix("--fps=").is_valid_int():
 			fps_cap = clampi(arg.trim_prefix("--fps=").to_int(), 0, 1000)
 		if arg == "--no-vsync": vsync = false
@@ -188,6 +209,7 @@ func _ready() -> void:
 	apply_hd()
 	apply_video.call_deferred()
 	_apply_window_title.call_deferred()
+	reset_pad_light.call_deferred()
 
 
 ## Puts the default keys (pad false) or controller bindings (pad true) back.
@@ -244,7 +266,7 @@ func _matches_roll_stick_preset() -> bool:
 
 func pad_preset() -> int:
 	for a in PAD_BUTTONS:
-		if a in ["roll_left", "roll_right"]:
+		if a in ["roll_left", "roll_right", "respawn"]:
 			continue
 		var cur_b := bindings(a, BUTTON)
 		var def_b: Array = PAD_BUTTONS[a]
@@ -310,15 +332,67 @@ static func pad_axis(axis: int, sign_: float) -> InputEventJoypadMotion:
 	return m
 
 
-static func event_name(e: InputEvent) -> String:
+static func _parse_usb_id(v: Variant) -> int:
+	if v is int:
+		return int(v)
+	var s := str(v).strip_edges().to_lower()
+	if s == "":
+		return 0
+	if s.begins_with("0x"):
+		return s.hex_to_int()
+	if s.length() == 4 and s.begins_with("0") and s.is_valid_hex_number(false):
+		return ("0x" + s).hex_to_int()
+	if s.is_valid_int():
+		return s.to_int()
+	if s.is_valid_hex_number(false):
+		return ("0x" + s).hex_to_int()
+	return 0
+
+
+static func pad_style_for(joy_name: String, info: Dictionary = {}) -> String:
+	var vid := _parse_usb_id(info.get("vendor_id", 0))
+	var pid := _parse_usb_id(info.get("product_id", 0))
+	if vid == 0x054c:
+		if pid in [0x0ce6, 0x0df2]:
+			return "ds5"
+		if pid in [0x05c4, 0x09cc, 0x0ba0]:
+			return "ps4"
+	var low := joy_name.to_lower()
+	if "dualsense" in low or "ps5" in low:
+		return "ds5"
+	if "dualshock" in low or "ps4" in low or "sony" in low or "wireless controller" in low:
+		return "ps4"
+	return "xbox"
+
+
+static func active_pad_style() -> String:
+	var pads := Input.get_connected_joypads()
+	if pads.is_empty():
+		return "xbox"
+	var dev := _active_pad_device if pads.has(_active_pad_device) else pads[0]
+	return pad_style_for(Input.get_joy_name(dev), Input.get_joy_info(dev))
+
+
+static func is_playstation_pad() -> bool:
+	return active_pad_style() != "xbox"
+
+
+static func event_name(e: InputEvent, style: String = "") -> String:
 	if e is InputEventKey:
 		var code := DisplayServer.keyboard_get_keycode_from_physical(e.physical_keycode)
 		return OS.get_keycode_string(code if code else e.physical_keycode).to_upper()
+	var st := style if style != "" else active_pad_style()
+	var is_ps := st in ["ds5", "ps4"]
 	if e is InputEventJoypadButton:
+		if is_ps:
+			if st == "ps4" and e.button_index == JOY_BUTTON_BACK:
+				return "SHARE"
+			return PAD_NAMES_PS.get(e.button_index, PAD_NAMES.get(e.button_index, "B%d" % e.button_index))
 		return PAD_NAMES.get(e.button_index, "B%d" % e.button_index)
 	if e is InputEventJoypadMotion:
 		var i: int = e.axis * 2 + int(e.axis_value > 0.0)
-		return AXIS_NAMES[i] if i < AXIS_NAMES.size() else "AXIS %d" % e.axis
+		var arr := AXIS_NAMES_PS if is_ps else AXIS_NAMES
+		return arr[i] if i < arr.size() else "AXIS %d" % e.axis
 	return ""
 
 
@@ -392,12 +466,14 @@ func _apply_window_title() -> void:
 func _apply_window_icon() -> void:
 	if DisplayServer.get_name() == "headless":
 		return
-	if OS.get_name() == "Windows" and FileAccess.file_exists("res://data/application.ico"):
-		DisplayServer.set_native_icon("res://data/application.ico")
-	if FileAccess.file_exists("res://data/application.png"):
-		var res := ResourceLoader.load("res://data/application.png")
-		var img: Image = res.get_image() if res is Texture2D else Image.load_from_file("res://data/application.png")
-		if img != null and not img.is_empty():
+	if OS.get_name() == "Windows":
+		var ico_path := DataPaths.path("application.ico")
+		if FileAccess.file_exists(ico_path):
+			DisplayServer.set_native_icon(ico_path)
+	var png_path := DataPaths.path("application.png")
+	if FileAccess.file_exists(png_path):
+		var img := Image.new()
+		if img.load_png_from_buffer(FileAccess.get_file_as_bytes(png_path)) == OK and not img.is_empty():
 			DisplayServer.set_icon(img)
 
 
@@ -435,7 +511,7 @@ func apply_hd() -> void:
 func snapshot() -> Dictionary:
 	var d := {resolution = resolution, fullscreen = fullscreen, vsync = vsync, fps_cap = fps_cap,
 			lensflare = lensflare, aspect_mode = aspect_mode,
-			graphics_quality = graphics_quality, texture_filter = texture_filter, bloom = bloom, rumble = rumble,
+			graphics_quality = graphics_quality, texture_filter = texture_filter, bloom = bloom, motion_blur = motion_blur, cockpit_comfort = cockpit_comfort, rumble = rumble,
 			hd_models = hd_models, hd_ui = hd_ui,
 			audio = audio.duplicate(), language = language, audio_language = audio_language, events = {}}
 	for a in KEYS:
@@ -458,6 +534,8 @@ func restore(d: Dictionary) -> void:
 	graphics_quality = clampi(int(d.get("graphics_quality", 1)), 0, QUALITY_MODES.size() - 1)
 	texture_filter = clampi(int(d.get("texture_filter", 2)), 0, TEX_FILTERS.size() - 1)
 	bloom = clampi(int(d.get("bloom", 100)), 0, 150)
+	motion_blur = clampi(int(d.get("motion_blur", 1)), 0, MOTION_BLUR_MODES.size() - 1)
+	cockpit_comfort = bool(d.get("cockpit_comfort", false))
 	rumble = bool(d.get("rumble", true))
 	if not rumble:
 		stop_rumble()
@@ -504,6 +582,8 @@ func save(path := SETTINGS) -> void:
 	c.set_value("video", "graphics_quality", graphics_quality)
 	c.set_value("video", "texture_filter", texture_filter)
 	c.set_value("video", "bloom", bloom)
+	c.set_value("video", "motion_blur", motion_blur)
+	c.set_value("video", "cockpit_comfort", cockpit_comfort)
 	c.set_value("video", "hd_models", hd_models)
 	c.set_value("video", "hd_ui", hd_ui)
 	c.set_value("pad", "rumble", rumble)
@@ -536,6 +616,8 @@ func _load(path := SETTINGS) -> void:
 	graphics_quality = clampi(int(c.get_value("video", "graphics_quality", graphics_quality)), 0, QUALITY_MODES.size() - 1)
 	texture_filter = clampi(int(c.get_value("video", "texture_filter", texture_filter)), 0, TEX_FILTERS.size() - 1)
 	bloom = clampi(int(c.get_value("video", "bloom", bloom)), 0, 150)
+	motion_blur = clampi(int(c.get_value("video", "motion_blur", motion_blur)), 0, MOTION_BLUR_MODES.size() - 1)
+	cockpit_comfort = bool(c.get_value("video", "cockpit_comfort", cockpit_comfort))
 	rumble = bool(c.get_value("pad", "rumble", rumble))
 	hd_models = bool(c.get_value("video", "hd_models", hd_models))
 	hd_ui = bool(c.get_value("video", "hd_ui", hd_ui))
@@ -570,8 +652,39 @@ static func _pad_code(e: InputEvent) -> int:
 	return 100 + e.axis * 2 + int(e.axis_value > 0.0)
 
 
+func _on_joy_connection_changed(dev: int, connected: bool) -> void:
+	if connected:
+		_active_pad_device = dev
+		set_pad_light(PAD_LIGHT_MENU, true)
+	elif _active_pad_device == dev:
+		var pads := Input.get_connected_joypads()
+		_active_pad_device = -1 if pads.is_empty() else pads[0]
+
+
+func set_pad_light(col: Color, force: bool = false) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var q := Vector3i(clampi(roundi(col.r * 255.0), 0, 255),
+			clampi(roundi(col.g * 255.0), 0, 255),
+			clampi(roundi(col.b * 255.0), 0, 255))
+	if not force and q == _pad_light_rgb:
+		return
+	_pad_light_rgb = q
+	var c := Color8(q.x, q.y, q.z)
+	for dev in Input.get_connected_joypads():
+		if Input.has_joy_light(dev):
+			Input.set_joy_light(dev, c)
+
+
+func reset_pad_light() -> void:
+	set_pad_light(PAD_LIGHT_MENU, true)
+
+
 ## F12 saves the current frame to user://screenshots, anywhere in the game.
 func _input(event: InputEvent) -> void:
+	if (event is InputEventJoypadButton and (event as InputEventJoypadButton).pressed) \
+			or (event is InputEventJoypadMotion and absf((event as InputEventJoypadMotion).axis_value) > 0.35):
+		_active_pad_device = event.device
 	if (event is InputEventMouseMotion and (event as InputEventMouseMotion).relative.length_squared() > 1.0) \
 			or event is InputEventMouseButton:
 		_mouse_idle = 0.0
@@ -649,6 +762,7 @@ func stop_rumble() -> void:
 	for dev in Input.get_connected_joypads():
 		Input.stop_joy_vibration(dev)
 	_rumble_active = false
+	reset_pad_light()
 
 
 func _notification(what: int) -> void:

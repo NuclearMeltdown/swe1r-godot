@@ -55,7 +55,7 @@ def read_current_version(root: Path) -> str:
         val = vf.read_text(encoding="utf-8").strip().lstrip("vV")
         if val:
             return val
-    return "0.2.2"
+    return "0.2.3"
 
 
 def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:
@@ -174,6 +174,9 @@ def _default_relaunch_cmd(root: Path, payload: Path) -> list[str]:
         return []
     if (payload / "SWE1R-Godot").is_file() or (root / "SWE1R-Godot").is_file():
         return [str(root / "SWE1R-Godot")]
+    rt = root / "engine" / "SWE1R-Godot-Runtime"
+    if (payload / "engine" / "SWE1R-Godot-Runtime").is_file() or rt.is_file():
+        return [str(rt)]
     return []
 
 
@@ -242,7 +245,9 @@ def stage_update(root: Path, url: str, target_version: str, expected_sha256: str
     else:
         raw_dir.rename(payload)
 
-    if not (payload / "patcher" / "main.gd").is_file() or not (payload / "game" / "project.godot").is_file():
+    has_pck_layout = (payload / "engine" / "game.pck").is_file() and (payload / "engine" / "patcher.pck").is_file()
+    has_src_layout = (payload / "patcher" / "main.gd").is_file() and (payload / "game" / "project.godot").is_file()
+    if not (has_pck_layout or has_src_layout):
         raise ValueError("Update archive does not contain a valid SWE1R-Godot release layout.")
 
     finisher = staging / "apply_staged.py"
@@ -350,17 +355,34 @@ def apply_staged_plan(plan_path: Path, wait_pid: int = 0, relaunch: bool = True)
             dst = root / rel
             if dst.is_file() and dst.stat().st_size == src.stat().st_size:
                 if _file_sha256(dst) == _file_sha256(src):
-                    if os.name != "nt" and (rel == "SWE1R-Godot" or rel.endswith(".sh") or rel.startswith("engine/Godot_")):
+                    if os.name != "nt" and (rel == "SWE1R-Godot" or rel.endswith(".sh") or rel.startswith("engine/Godot_") or rel in ("engine/SWE1R-Godot-Runtime", "engine/game", "engine/patcher")):
                         dst.chmod(0o755)
                     skipped += 1
                     continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             tmp = dst.with_name(f".{dst.name}.upd-{os.getpid()}")
             shutil.copy2(src, tmp)
-            if os.name != "nt" and (rel == "SWE1R-Godot" or rel.endswith(".sh") or rel.startswith("engine/Godot_")):
+            if os.name != "nt" and (rel == "SWE1R-Godot" or rel.endswith(".sh") or rel.startswith("engine/Godot_") or rel in ("engine/SWE1R-Godot-Runtime", "engine/game", "engine/patcher")):
                 tmp.chmod(0o755)
             _replace_with_retry(tmp, dst)
             updated += 1
+
+        if (payload / "engine" / "game.pck").is_file() and (payload / "engine" / "patcher.pck").is_file():
+            for stale in (
+                "engine/game.exe",
+                "engine/patcher.exe",
+                "engine/game",
+                "engine/patcher",
+                "engine/Godot_v4.7.2-stable_win64.exe",
+                "engine/Godot_v4.7.2-stable_win64_console.exe",
+                "engine/Godot_v4.7.2-stable_linux.x86_64",
+            ):
+                sp = root / stale
+                if sp.is_file():
+                    try:
+                        sp.unlink()
+                    except OSError:
+                        pass
 
         cache_cfg = root / "game" / ".godot" / "global_script_class_cache.cfg"
         if cache_cfg.is_file():

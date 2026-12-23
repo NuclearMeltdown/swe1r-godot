@@ -110,6 +110,8 @@ def collect_public_files() -> list[Path]:
         files.append(pr.require_file(rel))
 
     files.append(pr.require_file("game/project.godot"))
+    files.append(pr.require_file("game/export_presets.cfg"))
+    files.append(pr.require_file("game/icon.png"))
     for sub in ["game/scenes", "game/scripts", "game/shaders", "game/locales", "game/tests"]:
         base = ROOT / sub
         for path in sorted(base.rglob("*")):

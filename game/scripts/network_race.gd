@@ -54,8 +54,11 @@ func build(owner) -> void:
 	Scenery.build(race, false, race._planet, race._number)
 	await Loading.step(0.05)
 	race.add_child(race.track)
+	race.track.planet = race._planet
 	race.track.mirrored = GameState.mirror
-	race.track.load_original("res://data/tracks/%02d" % track_id)
+	race.track.load_original(DataPaths.path("tracks/%02d" % track_id))
+	race.track.light_streak_distance = Race.LIGHT_STREAK_DISTANCE
+	Scenery.apply_quality(race)
 	await Loading.step(0.5)
 	if host:
 		_make_manifest()
@@ -88,7 +91,7 @@ func build(owner) -> void:
 		p.stats = PodStats.by_id(entry.pilot).duplicate()
 		for k in STATS.size(): p.stats.set(STATS[k], float(row.stats[k]))
 		if host:
-			p.controller = PodController.Racer.new(float(row.skill)) if p.ai else NetworkDriver.new()
+			p.controller = PodController.Racer.new(float(row.skill), int(row.pilot), false, String(row.get("tier", ""))) if p.ai else NetworkDriver.new()
 		else:
 			p.controller = null
 			p.set_meta("network_replica", true)
@@ -110,6 +113,7 @@ func build(owner) -> void:
 		p.place_at_grid(e.grid_slot, race.entries.size())
 		e.last_offset = race.track.offset_of(p.global_position)
 		if host:
+			p.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_ON
 			p.lap_done.connect(race._on_lap.bind(e))
 			p.crashed.connect(race._on_racer_crashed.bind(e))
 			p.flame_attack.connect(_on_flame.bind(e))
@@ -149,8 +153,18 @@ func build(owner) -> void:
 	race._intro = 0.0
 	race._countdown = 3.0
 	race.banner = Ui320.own("WAITING FOR RACERS", "WARTE AUF MITSPIELER")
+	var init_gate := Color(1.0, 0.08, 0.05, 1.0)
+	race.track.set_finish_gate_color(init_gate)
+	Controls.set_pad_light(init_gate)
 	race.process_mode = Node.PROCESS_MODE_INHERIT
-	get_tree().physics_interpolation = false # replicas are interpolated against the host timeline
+	# Step host/track/camera at 30 Hz and interpolate across render frames; client replicas stay OFF
+	# so render_step() can interpolate them along the host timeline without double smoothing.
+	get_tree().physics_interpolation = true
+	get_tree().root.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	race.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_ON
+	race._hud.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	race.pause_menu.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	race.reset_physics_interpolation()
 	Loading.finish()
 	Sfx.racing = true
 	Sfx.select_track_music(race._planet, race._number)
@@ -167,7 +181,7 @@ func _make_manifest() -> void:
 	var rng = RandomNumberGenerator.new()
 	rng.seed = GameState.online_seed
 	seed(GameState.online_seed)
-	PodController.Racer.grip = race._track_grip(GameState.track, false)
+	PodController.Racer.grip = 1.0
 	match_id = "%s-%s" % [GameState.online_seed, Time.get_ticks_usec()]
 	var rows = []
 	for human: Dictionary in GameState.online_roster:
@@ -180,11 +194,13 @@ func _make_manifest() -> void:
 		if not PodStats.by_id(pilot).racer_name.is_empty(): pool.append(pilot)
 	Race._shuffle(pool, rng)
 	if GameState.online_bots:
+		var bot_tier := PodController.Racer.tier_name(GameState.ai_speed)
+		var bot_skill := PodController.Racer.base_skill(bot_tier)
 		while rows.size() < 12:
 			var pilot = pool.pop_back()
 			var stats = GameState.mp_stats_for(pilot, GameState.online_upgrade_level, GameState.online_stats_mode, GameState.online_base_pilot)
-			var skill = clampf([0.15,0.5,0.85][GameState.ai_speed] + rng.randf_range(-0.12,0.12), 0.0, 1.0)
-			rows.append(_manifest_row("ai:%d" % rows.size(), pilot, true, stats, skill))
+			var skill = clampf(bot_skill + rng.randf_range(-0.08, 0.08), 0.0, 1.0)
+			rows.append(_manifest_row("ai:%d" % rows.size(), pilot, true, stats, skill, bot_tier))
 	var slots = range(rows.size())
 	Race._shuffle(slots, rng)
 	for index in rows.size(): rows[index].grid = slots[index]
@@ -192,10 +208,10 @@ func _make_manifest() -> void:
 		track = GameState.track, laps = race.laps, hardcore = GameState.hardcore}
 
 
-func _manifest_row(id: String, pilot: int, ai: bool, stats: PodStats, skill: float) -> Dictionary:
+func _manifest_row(id: String, pilot: int, ai: bool, stats: PodStats, skill: float, tier: String = "") -> Dictionary:
 	var values = []
 	for field in STATS: values.append(stats.get(field))
-	return {owner = id, pilot = pilot, ai = ai, stats = values, skill = skill, grid = 0}
+	return {owner = id, pilot = pilot, ai = ai, stats = values, skill = skill, tier = tier, grid = 0}
 
 
 func _wait_loaded() -> void:
@@ -248,11 +264,14 @@ func physics_step(dt: float) -> void:
 			if race._countdown > 0.0:
 				race._countdown = maxf(race._countdown - dt, 0.0)
 				race.banner = str(ceili(race._countdown)) if race._countdown > 0.0 else "GO!"
+				var gc := Race._countdown_gate_color(race._countdown)
+				race.track.set_finish_gate_color(gc)
+				Controls.set_pad_light(gc)
 				for e in race.entries:
 					e.pod.start_window = race._countdown > 0.05 and race._countdown < 0.3
 					e.pod.locked = race._countdown > 0.0 or e.pod.out
 			else:
-				if race.player.lap_time > 1.0 and not race.pod.out: race.banner = ""
+				if race.player.lap_time > 1.0 and not race.pod.out and not race.is_spectating(): race.banner = ""
 				for e in race.entries:
 					if e.lap < race.laps and not e.pod.out:
 						e.lap_time += dt
@@ -267,7 +286,13 @@ func physics_step(dt: float) -> void:
 		OnlineSession.send_packet(packet, "host", true)
 		if _last_receive_at >= 0 and Time.get_ticks_msec() - _last_receive_at > 15000:
 			_fail_room(Ui320.own("Connection to host timed out.", "Der Host sendet keine Rennzustände mehr."))
-	if race.over and not paused and Input.is_action_just_pressed("ui_accept"):
+	if GameState.hardcore and race.player != null and race.pod.out:
+		race.step_hardcore_spectator(dt, true)
+	var can_leave: bool = bool(race.over) or (host and race.can_exit_spectator() and race.spectate_ready())
+	if can_leave and not paused and Input.is_action_just_pressed("ui_accept"):
+		if host and not race.over:
+			race._end_race()
+			_send_snapshot()
 		race._return_to_menu()
 
 
@@ -288,9 +313,21 @@ func on_lap(e) -> void:
 
 func check_finished() -> void:
 	if not host or race.over: return
+	var any_human_finished := false
+	var any_ai_racing := false
 	for e in race.entries:
-		if not e.pod.ai and e.lap < race.laps and not e.pod.out: return
+		if not e.pod.ai:
+			if e.lap >= race.laps:
+				any_human_finished = true
+			elif not e.pod.out:
+				return
+		elif not e.pod.out and e.lap < race.laps:
+			any_ai_racing = true
+	if GameState.hardcore and not any_human_finished and any_ai_racing:
+		return
 	race._end_race()
+	if GameState.hardcore and not any_human_finished and race.banner == "":
+		race.banner = Ui320.own("RACE OVER", "RENNEN BEENDET")
 	_send_snapshot()
 
 
@@ -346,6 +383,7 @@ func _valid_manifest(packet: Dictionary) -> bool:
 		if int(row.pilot) < 0 or int(row.pilot) > 24 or int(row.grid) < 0 or int(row.grid) >= rows.size() or slots.has(int(row.grid)): return false
 		if not row.get("ai") is bool: return false
 		if row.has("name") and (not row.get("name") is String or String(row.get("name")).length() > 32): return false
+		if row.has("tier") and not PodController.Racer.TIER_ORDER.has(String(row.get("tier"))): return false
 		ids[row.owner] = true
 		slots[int(row.grid)] = true
 	return ids.has("host") and ids.has(OnlineSession.peer_id)
@@ -424,7 +462,12 @@ func _on_packet(packet: Dictionary) -> void:
 func _apply_snapshot(packet: Dictionary) -> void:
 	started = packet.started
 	race._countdown = maxf(float(packet.countdown),0.0)
-	race.banner = packet.banner
+	if not (GameState.hardcore and race.pod != null and race.pod.out):
+		race.banner = packet.banner
+	var gc := Race._countdown_gate_color(race._countdown)
+	race.track.set_finish_gate_color(gc)
+	if race._countdown > 0.0:
+		Controls.set_pad_light(gc)
 	race.end_t = maxf(float(packet.end_t),0.0)
 	for row: Dictionary in packet.entries:
 		var e = _by_owner[row.owner]

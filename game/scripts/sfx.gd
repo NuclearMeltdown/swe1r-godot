@@ -61,10 +61,10 @@ var _delayed := [-1, 0, 0]        # swrSound_delayedSfx*: category, speaker, lin
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
-	var b: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/sounds/bank.json"))
+	var b: Variant = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("sounds/bank.json")))
 	if b is Array:
 		_bank = b
-	var v: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/sounds/voices.json"))
+	var v: Variant = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("sounds/voices.json")))
 	if v is Dictionary:
 		_voices = v
 	_spk_cool.resize(0x17)
@@ -566,7 +566,7 @@ func _process(dt: float) -> void:
 func available_audio_languages() -> PackedStringArray:
 	var out := PackedStringArray(["en"])
 	for lang: String in ["de", "fr", "es", "it"]:
-		var base := "res://data/locales/%s" % lang
+		var base := DataPaths.path("locales/%s" % lang)
 		var has_wavs := false
 		var sounds_dir := base + "/sounds"
 		if DirAccess.dir_exists_absolute(sounds_dir):
@@ -598,9 +598,9 @@ func set_audio_language(lang: String) -> bool:
 
 func _stream(f: int) -> AudioStreamWAV:
 	if not _streams.has(f):
-		var path := "res://data/sounds/%d.wav" % f
+		var path := DataPaths.path("sounds/%d.wav" % f)
 		if audio_language != "en":
-			var lp := "res://data/locales/%s/sounds/%d.wav" % [audio_language, f]
+			var lp := DataPaths.path("locales/%s/sounds/%d.wav" % [audio_language, f])
 			if FileAccess.file_exists(lp):
 				path = lp
 		_streams[f] = AudioStreamWAV.load_from_file(path)

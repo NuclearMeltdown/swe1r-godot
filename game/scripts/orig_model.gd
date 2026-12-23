@@ -42,7 +42,7 @@ static var _hd_textures := {}
 
 
 static func has_hd_models() -> bool:
-	var dir := "res://data/hd/models"
+	var dir := DataPaths.path("hd/models")
 	if not DirAccess.dir_exists_absolute(dir):
 		return false
 	for f: String in DirAccess.get_files_at(dir):
@@ -53,10 +53,10 @@ static func has_hd_models() -> bool:
 
 static func model_path(id: int) -> String:
 	if use_hd_models:
-		var hd := "res://data/hd/models/%d" % id
+		var hd := DataPaths.path("hd/models/%d" % id)
 		if FileAccess.file_exists(hd + ".json") and FileAccess.file_exists(hd + ".bin"):
 			return hd
-	return "res://data/models/%d" % id
+	return DataPaths.path("models/%d" % id)
 
 
 static func model_exists(id: int) -> bool:
@@ -76,7 +76,7 @@ static func create(id: int) -> OrigModel:
 func load_model(id: int, surface_shaded := false, unshaded_textures: Array[int] = [],
 		unshaded_mats: Array[int] = [], unshaded_boost := 0.8) -> bool:
 	var path := model_path(id)
-	is_hd = path.begins_with("res://data/hd/")
+	is_hd = DataPaths.is_hd_path(path)
 	var info = JSON.parse_string(FileAccess.get_file_as_string(path + ".json"))
 	var buf := FileAccess.get_file_as_bytes(path + ".bin")
 	if not info is Dictionary or buf.is_empty():
@@ -116,13 +116,13 @@ func load_model(id: int, surface_shaded := false, unshaded_textures: Array[int] 
 		node.transform = _local(nodes.size() - 1)
 		node.visible = not n.get("hidden", false)
 	if _scene_data.is_empty():
-		var raw: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/display_scene.json"))
+		var raw: Variant = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("display_scene.json")))
 		if raw is Dictionary:
 			_scene_data = raw
 	if not _hd_scene_loaded:
 		_hd_scene_loaded = true
-		if FileAccess.file_exists("res://data/hd/display_scene.json"):
-			var hd_raw: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/hd/display_scene.json"))
+		if FileAccess.file_exists(DataPaths.path("hd/display_scene.json")):
+			var hd_raw: Variant = JSON.parse_string(FileAccess.get_file_as_string(DataPaths.path("hd/display_scene.json")))
 			if hd_raw is Dictionary:
 				_hd_scene_data = hd_raw
 	var posed: Variant = _hd_scene_data.get(str(id)) if is_hd and _hd_scene_data.has(str(id)) else _scene_data.get(str(id))
@@ -676,7 +676,7 @@ static func _shader(blend: bool, zcmp: bool, sky := false, native_lit := false, 
 static func _texture(idx: int, prefer_hd := false) -> ImageTexture:
 	if prefer_hd:
 		if not _hd_textures.has(idx):
-			var hd_path := "res://data/hd/textures/%d.png" % idx
+			var hd_path := DataPaths.path("hd/textures/%d.png" % idx)
 			if FileAccess.file_exists(hd_path):
 				var img := Image.new()
 				img.load_png_from_buffer(FileAccess.get_file_as_bytes(hd_path))
@@ -687,7 +687,7 @@ static func _texture(idx: int, prefer_hd := false) -> ImageTexture:
 		return _hd_textures[idx]
 	if not _textures.has(idx):
 		var img := Image.new()
-		img.load_png_from_buffer(FileAccess.get_file_as_bytes("res://data/textures/%d.png" % idx))
+		img.load_png_from_buffer(FileAccess.get_file_as_bytes(DataPaths.path("textures/%d.png" % idx)))
 		img.generate_mipmaps()           # runtime only: sampled nearest per level, no new texels
 		_textures[idx] = ImageTexture.create_from_image(img)
 	return _textures[idx]

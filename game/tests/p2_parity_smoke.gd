@@ -20,6 +20,16 @@ func _ready() -> void:
 
 
 func _run() -> void:
+	var _snap_paths: Array[String] = [GameState.GLOBAL, GameState.GLOBAL_BINARY]
+	if not GameState.player_name.is_empty():
+		_snap_paths.append(GameState._profile_path(GameState.player_name))
+		_snap_paths.append(GameState._sav_path(GameState.player_name))
+	var _snap_exists := {}
+	var _snap_bytes := {}
+	for _sp in _snap_paths:
+		var ex := FileAccess.file_exists(_sp)
+		_snap_exists[_sp] = ex
+		_snap_bytes[_sp] = FileAccess.get_file_as_bytes(_sp) if ex else PackedByteArray()
 	# 1. Audio keep-alive fade for 0x4b (carousel edge) and 0x4f (Cantina holo hum)
 	Sfx.ui(0x4b)
 	var b_idx := _find_voice(0x4b)
@@ -210,12 +220,23 @@ func _run() -> void:
 	sb_pod.free()
 	tr.queue_free()
 
-	# 6. Per-profile infinite_money isolation
+	# 6. Per-profile infinite_money isolation (preserve every GameState profile field cleanly)
 	var saved_inf := GameState.infinite_money
 	var saved_pinf := GameState.profile_infinite_money
 	var saved_trug := GameState.truguts
 	var saved_pil := GameState.pilots_unlocked
 	var saved_name := GameState.player_name
+	var saved_pilot := GameState.pilot
+	var saved_tracks := GameState.tracks_unlocked.duplicate()
+	var saved_circuits := GameState.circuits_completed
+	var saved_beat := GameState.beat_place.duplicate()
+	var saved_droids := GameState.pit_droids
+	var saved_levels := GameState.levels.duplicate()
+	var saved_healths := GameState.healths.duplicate()
+	var saved_meta := GameState.profile_meta.duplicate(true)
+	var saved_pmovies := GameState.planet_movies_seen
+	var saved_profiles := GameState.save_profiles.duplicate(true)
+	var saved_checksum := GameState.save_checksum
 	GameState.infinite_money = false
 	GameState._apply_profile_dict({name = "TestInf", pilots = 0x7fffff, truguts = 999999, infinite_money = true})
 	check(GameState.profile_infinite_money and GameState.truguts == GameState.MONEY,
@@ -236,6 +257,17 @@ func _run() -> void:
 	GameState.truguts = saved_trug
 	GameState.pilots_unlocked = saved_pil
 	GameState.player_name = saved_name
+	GameState.pilot = saved_pilot
+	GameState.tracks_unlocked = saved_tracks
+	GameState.circuits_completed = saved_circuits
+	GameState.beat_place = saved_beat
+	GameState.pit_droids = saved_droids
+	GameState.levels = saved_levels
+	GameState.healths = saved_healths
+	GameState.profile_meta = saved_meta
+	GameState.planet_movies_seen = saved_pmovies
+	GameState.save_profiles = saved_profiles
+	GameState.save_checksum = saved_checksum
 
 	# 7. Hangar TAUNT/UNLOCK_SHOW room forcing + Workshop mouse orbit without mouse_extras + Settings music
 	GameState.startup_movies_seen = true
@@ -438,6 +470,14 @@ func _run() -> void:
 	h3.queue_free()
 	await get_tree().process_frame
 
+	for _sp in _snap_paths:
+		if bool(_snap_exists[_sp]):
+			var _rf := FileAccess.open(_sp, FileAccess.WRITE)
+			if _rf != null:
+				_rf.store_buffer(_snap_bytes[_sp] as PackedByteArray)
+				_rf.close()
+		elif FileAccess.file_exists(_sp):
+			DirAccess.remove_absolute(_sp)
 	print(("FAIL" if failures else "PASS") + " P2 parity smoke: %d checks, %d failures" % [checks, failures])
 	get_tree().quit(1 if failures else 0)
 

@@ -165,7 +165,7 @@ func set_setting(key: String, value: Variant) -> void:
 		"bots":
 			settings.bots = bool(value)
 		"ai_speed":
-			settings.ai_speed = clampi(int(value), 0, 2)
+			settings.ai_speed = clampi(int(value), 0, 3)
 		"hardcore":
 			settings.hardcore = bool(value)
 		"mirror":
@@ -190,7 +190,7 @@ func host_create_lobby(server_endpoint := "", preferred_code := "") -> Error:
 		"stats_mode": GameState.MP_STATS_IDENTICAL if GameState.online_stats_mode == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED,
 		"base_pilot": clampi(GameState.online_base_pilot, 0, 22),
 		"bots": true,
-		"ai_speed": clampi(GameState.ai_speed, 0, 2),
+		"ai_speed": clampi(GameState.ai_speed, 0, 3),
 		"hardcore": GameState.hardcore,
 		"mirror": GameState.mirror,
 	}
@@ -683,7 +683,7 @@ func _enter_roulette_from_packet(packet: Dictionary) -> void:
 		"stats_mode": GameState.MP_STATS_IDENTICAL if String(s.get("stats_mode", GameState.MP_STATS_BALANCED)) == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED,
 		"base_pilot": clampi(int(s.get("base_pilot", 0)), 0, 22),
 		"bots": bool(s.get("bots", true)),
-		"ai_speed": clampi(int(s.get("ai_speed", 1)), 0, 2),
+		"ai_speed": clampi(int(s.get("ai_speed", 1)), 0, 3),
 		"hardcore": bool(s.get("hardcore", false)),
 		"mirror": bool(s.get("mirror", false)),
 	}
@@ -788,7 +788,7 @@ func _apply_lobby_snapshot(packet: Dictionary) -> void:
 			"stats_mode": GameState.MP_STATS_IDENTICAL if String(s.get("stats_mode", GameState.MP_STATS_BALANCED)) == GameState.MP_STATS_IDENTICAL else GameState.MP_STATS_BALANCED,
 			"base_pilot": clampi(int(s.get("base_pilot", 0)), 0, 22),
 			"bots": bool(s.get("bots", true)),
-			"ai_speed": clampi(int(s.get("ai_speed", 1)), 0, 2),
+			"ai_speed": clampi(int(s.get("ai_speed", 1)), 0, 3),
 			"hardcore": bool(s.get("hardcore", false)),
 			"mirror": bool(s.get("mirror", false)),
 		}

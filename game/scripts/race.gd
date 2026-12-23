@@ -40,6 +40,7 @@ class Entry:
 	var network_progress := -1.0          # remote player's latest 0..1 lap fraction
 	var ram_bonus := 0                    # user-requested ram bounty, paid once after the race
 	var bounty_claimed := false
+	var elim_logged := false
 
 	func total() -> float:
 		var s := 0.0
@@ -65,7 +66,16 @@ class Entry:
 var laps := 3
 var banner := ""
 var entries: Array[Entry] = []
+var elim_feed: Array[Dictionary] = []
 var player: Entry
+var spectate_entry: Entry = null
+var _spectate_started := false
+var _spectate_delay := 0.0
+var _spectate_switching := false
+var _spectate_switch_t := 0.0
+var _spectate_nav_dir := 0
+var spectate_flash_dir := 0
+var spectate_flash_t := 0.0
 var remote_entry: Entry
 
 var lap: int:
@@ -93,9 +103,6 @@ var debug_enabled := false              # explicit --test/--debug only
 var _demo := false                     # a race of the credits demo: AI only, no HUD
 var _finish_t := 3.0
 var _finished := 0
-var _ai_skill_offsets := {}
-var _ai_track_grip := {}
-var _ai_tuning_loaded := false
 var pause_menu := PauseMenu.new()
 ## Judge state 2 (swrObjJdge_F0 0x45e200): every local pod is through. Clocks and standings
 ## stand still, the pods fly on under autopilot until a key ends the race ('Fini'); no timeout.
@@ -199,11 +206,11 @@ func _ready() -> void:
 			GameState.demo_seen = true
 	if GameState.online:
 		rng.seed = GameState.online_seed
-	PodController.Racer.grip = grip_override if grip_override > 0.0 \
-			else _track_grip(track_no, raw_ai)
+	# No per-track AI values: every track uses the same physics-based driving model.
+	PodController.Racer.grip = grip_override if grip_override > 0.0 else PodController.Racer.DEFAULT_GRIP
 	if count < 0:
 		count = 1 if _mode != "" else GameState.racers
-	var dir := "res://data/tracks/%02d" % track_no
+	var dir := DataPaths.path("tracks/%02d" % track_no)
 	var original := track_no >= 0 and FileAccess.file_exists(dir + "/track.json")
 	OrigModel.shaded = true                 # original materials lit by the sun, shadows and AO
 	OrigModel.track_shaded = original
@@ -237,12 +244,13 @@ func _ready() -> void:
 			else (PodStats.by_id(player.pilot) if player.pilot >= 0 else PodStats.by_name(racer))
 	if _demo:
 		# swrObjTest_F3 sets the autopilot flag on every pod of a demo race
-		var demo_skill: float = [0.15, 0.5, 0.85][GameState.ai_speed]
-		player.pod.controller = PodController.Racer.new(demo_skill + _track_skill_offset(track_no, raw_ai), player.pilot)
+		var demoTier := PodController.Racer.tier_name(GameState.ai_speed)
+		var demo_skill := PodController.Racer.base_skill(demoTier)
+		player.pod.controller = PodController.Racer.new(demo_skill, player.pilot, false, demoTier)
 	elif _mode != "":
 		var ap: PodController.Autopilot = PodController.Autopilot.new() if args.has("--autopilot") \
-				else PodController.Racer.new(clampf((0.5 if skill < 0.0 else skill)
-						+ _track_skill_offset(track_no, raw_ai), 0.0, 1.0), player.pilot)
+				else PodController.Racer.new(clampf(0.5 if skill < 0.0 else skill, 0.0, 1.0), player.pilot,
+						false, "" if skill >= 0.0 else PodController.Racer.tier_name(GameState.ai_speed))
 		ap.branch = branch
 		if ap is PodController.Racer:
 			(ap as PodController.Racer).branch_locked = branch_explicit
@@ -272,7 +280,7 @@ func _ready() -> void:
 			if (track_no >= 0 and GameState.hangar and track_no < GameState.hangar.tracks.size()) \
 			else player.pilot
 	record_pilot = int(rec.get("pilot3", fav_p))
-	_add_opponents(count - entries.size(), rng, skill, _track_skill_offset(track_no, raw_ai), track_no, raw_ai)
+	_add_opponents(count - entries.size(), rng, skill, track_no, raw_ai)
 
 	# swrObjJdge_SpawnRacers deals the grid slots at random. A single test pod keeps --start.
 	var slots := range(entries.size())
@@ -372,11 +380,17 @@ func _ready() -> void:
 		_intro = INTRO_TIME
 		hud.visible = false
 		cam.start_sweep()
-		track.set_finish_gate_color(Color(1.0, 0.08, 0.05, 1.0))
+		var red_gate := Color(1.0, 0.08, 0.05, 1.0)
+		track.set_finish_gate_color(red_gate)
+		Controls.set_pad_light(red_gate)
 	elif _demo:
-		track.set_finish_gate_color(Color(1.0, 0.08, 0.05, 1.0))
+		var red_gate := Color(1.0, 0.08, 0.05, 1.0)
+		track.set_finish_gate_color(red_gate)
+		Controls.set_pad_light(red_gate)
 	else:
-		track.set_finish_gate_color(Color(0.08, 1.0, 0.22, 0.90))
+		var green_gate := Color(0.08, 1.0, 0.22, 0.90)
+		track.set_finish_gate_color(green_gate)
+		Controls.set_pad_light(green_gate)
 	if _mode != "":
 		_countdown = 0.0
 		for e in entries:
@@ -389,78 +403,42 @@ func _ready() -> void:
 
 
 ## Fills the field with other pilots, each on its own pod with the original stats. Their skill
-## comes from the AI speed setting, spread a little per pilot (--skill=S sets it for all).
-func _add_opponents(n: int, rng: RandomNumberGenerator, skill: float, tuning_offset := 0.0,
+## comes from the AI speed tier, spread a little per pilot (--skill=S sets it for all).
+func _add_opponents(n: int, rng: RandomNumberGenerator, skill: float,
 		track_no := -1, raw_ai := false) -> void:
+	var favorite_track := track_no if track_no >= 0 else GameState.track
+	var fav_pilot := int(GameState.hangar.tracks[favorite_track].favourite) \
+			if (favorite_track >= 0 and GameState.hangar and favorite_track < GameState.hangar.tracks.size()) else -1
 	var pool: Array[int] = []
 	for i in PodStats.all().size():
 		if i != player.pilot and (remote_entry == null or i != remote_entry.pilot) \
-				and PodStats.all()[i].racer_name != "":
+				and i != fav_pilot and PodStats.all()[i].racer_name != "":
 			pool.append(i)
 	_shuffle(pool, rng)
+	if fav_pilot >= 0 and fav_pilot != player.pilot and (remote_entry == null or fav_pilot != remote_entry.pilot) \
+			and fav_pilot < PodStats.all().size() and PodStats.all()[fav_pilot].racer_name != "":
+		pool.push_front(fav_pilot)
 	var full_hp := PackedByteArray([255, 255, 255, 255, 255, 255, 255])
 	for i in mini(n, pool.size()):
 		var e := Entry.new()
 		e.pilot = pool[i]
 		e.pod = Pod.new()
-		var lv := GameState.ai_levels(rng)
+		e.pod.ai = true
+		e.pod.pacer = (e.pilot == fav_pilot)
+		var lv := GameState.ai_levels(rng, e.pod.pacer)
 		e.pod.stats = GameState.stats_for(e.pilot, lv, full_hp) if raw_ai \
 				else GameState.ai_stats_for(e.pilot, player.pilot, lv, full_hp)
-		var base: float = [0.15, 0.5, 0.85][GameState.ai_speed]
-		e.pod.ai = true
-		var favorite_track := track_no if track_no >= 0 else GameState.track
-		e.pod.pacer = e.pilot == int(GameState.hangar.tracks[favorite_track].favourite)
-		var adjusted := skill if skill >= 0.0 else base + rng.randf_range(-0.10, 0.10)
-		var ai := PodController.Racer.new(clampf(adjusted + tuning_offset, 0.0, 1.0), e.pilot, e.pod.pacer)
+		var is_tourney := _from_menu and GameState.tournament
+		var tier_idx := clampi(GameState.ai_speed, 0, 3)
+		var tier := PodController.Racer.tier_name(tier_idx)
+		var base: float = [0.42, 0.58, 0.74, 0.88][clampi(GameState.circuit, 0, 3)] \
+				if is_tourney else PodController.Racer.base_skill(tier)
+		var spread := rng.randf_range(0.02, 0.08) if e.pod.pacer else rng.randf_range(-0.05, 0.05)
+		var adjusted := skill if skill >= 0.0 else base + spread
+		var ai := PodController.Racer.new(clampf(adjusted, 0.0, 1.0), e.pilot, e.pod.pacer,
+				"" if (skill >= 0.0 or is_tourney) else tier)
 		e.pod.controller = ai
 		entries.append(e)
-
-
-## Calibration profiles shift all AI driving parameters together while preserving each
-## difficulty tier. Runs intended to measure raw values pass --raw-ai.
-func _track_skill_offset(track_no: int, raw_ai: bool) -> float:
-	if raw_ai or track_no < 0:
-		return 0.0
-	_load_ai_tuning()
-	return clampf(float(_ai_skill_offsets.get("%02d" % track_no, 0.0)), -0.35, 0.35)
-
-
-const DEFAULT_AI_TRACK_GRIP := {
-	"02": 2.0,
-	"10": 2.1,
-	"11": 2.4,
-	"13": 2.4,
-	"14": 2.2,
-	"19": 2.5,
-	"20": 2.2,
-}
-
-
-func _track_grip(track_no: int, raw_ai: bool) -> float:
-	if raw_ai or track_no < 0:
-		return 3.0
-	_load_ai_tuning()
-	var key := "%02d" % track_no
-	var fallback := float(DEFAULT_AI_TRACK_GRIP.get(key, 3.0))
-	return clampf(float(_ai_track_grip.get(key, fallback)), 0.5, 8.0)
-
-
-func _load_ai_tuning() -> void:
-	if _ai_tuning_loaded:
-		return
-	_ai_tuning_loaded = true
-	var path := "res://data/ai_track_tuning.json"
-	if not FileAccess.file_exists(path):
-		return
-	var value: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
-	if not value is Dictionary:
-		return
-	var offsets: Variant = value.get("difficulty_offset", {})
-	var grips: Variant = value.get("grip", {})
-	if offsets is Dictionary:
-		_ai_skill_offsets = offsets
-	if grips is Dictionary:
-		_ai_track_grip = grips
 
 
 static func _shuffle(a: Array, rng: RandomNumberGenerator) -> void:
@@ -489,7 +467,7 @@ const DUEL_HOLD := 3.0
 
 func _process(dt: float) -> void:
 	if player:
-		track.set_visual_toggles(pod.collision_toggles)
+		track.set_visual_toggles(watched_entry().pod.collision_toggles)
 		if _planet == 4 and track != null and track.original:
 			var ref_pos := _cam.global_position if _cam != null else pod.global_position
 			Scenery.update_baroonda_atmosphere(self, track.volcano_heat_at(ref_pos), dt)
@@ -527,6 +505,7 @@ func _rival_near() -> bool:
 
 
 func _physics_process(dt: float) -> void:
+	_tick_elim_feed(dt)
 	if network:
 		network.physics_step(dt)
 		return
@@ -564,7 +543,9 @@ func _physics_process(dt: float) -> void:
 	if _countdown > 0.0:
 		_countdown -= dt
 		banner = str(ceili(_countdown)) if (_countdown > 0.0 and _countdown < 3.0) else ("" if _countdown >= 3.0 else "GO!")
-		track.set_finish_gate_color(_countdown_gate_color(_countdown))
+		var gate_col := _countdown_gate_color(_countdown)
+		track.set_finish_gate_color(gate_col)
+		Controls.set_pad_light(gate_col)
 		for e in entries:
 			e.pod.start_window = _countdown > 0.05 and _countdown < 0.3
 			e.pod.locked = _countdown > 0.0
@@ -579,6 +560,9 @@ func _physics_process(dt: float) -> void:
 			_check_lap(e)
 	_step_active_flame_attacks()
 	if pod.out:
+		if GameState.hardcore:
+			step_hardcore_spectator(dt, false)
+			return
 		if _from_menu:
 			_finish_t -= dt
 			if _finish_t <= 0.0:
@@ -593,7 +577,9 @@ func _physics_process(dt: float) -> void:
 func _demo_step(dt: float) -> void:
 	if _countdown > 0.0:
 		_countdown -= dt
-		track.set_finish_gate_color(_countdown_gate_color(_countdown))
+		var gate_col := _countdown_gate_color(_countdown)
+		track.set_finish_gate_color(gate_col)
+		Controls.set_pad_light(gate_col)
 		for e in entries:
 			e.pod.start_window = _countdown > 0.05 and _countdown < 0.3
 			e.pod.locked = _countdown > 0.0
@@ -675,7 +661,7 @@ func _on_lap(e: Entry) -> void:
 			_finish_voice(e)
 			# The local pod hands over to the autopilot (flags0 LOCAL off, AI on).
 			if e.pod.controller is PodController.Player:
-				e.pod.controller = PodController.Racer.new(0.5, e.pilot)
+				e.pod.controller = PodController.Racer.new(0.5, e.pilot, false, PodController.Racer.tier_name(GameState.ai_speed))
 			if remote_entry == null or remote_entry.lap >= laps or not OnlineSession.connected:
 				_end_race()
 			else:
@@ -905,6 +891,184 @@ func place() -> int:
 	return standings().find(player) + 1
 
 
+func watched_entry() -> Entry:
+	return spectate_entry if spectate_entry != null else player
+
+
+func is_spectating() -> bool:
+	return spectate_entry != null
+
+
+func entry_place(e: Entry) -> int:
+	if e == null:
+		return 1
+	return standings().find(e) + 1
+
+
+func alive_spectate_targets() -> Array[Entry]:
+	var out: Array[Entry] = []
+	for e in standings():
+		if e != player and not e.pod.out:
+			out.append(e)
+	return out
+
+
+func _set_spectate_entry(e: Entry) -> void:
+	spectate_entry = e
+	var wp: Pod = e.pod if e != null else (player.pod if player != null else null)
+	if _cam != null:
+		_cam.manual_spectating = (e != null)
+		if wp != null:
+			_cam.set_target(wp)
+	if _hud != null and wp != null:
+		_hud.pod = wp
+		if e != null and not wp.dead:
+			_hud._fade = 1.0
+			_hud._hold = 5.0
+	if _weather != null and wp != null:
+		_weather.pod = wp
+
+
+func spectate_ready() -> bool:
+	return _spectate_started and _spectate_delay <= 0.0
+
+
+func can_exit_spectator() -> bool:
+	if not GameState.online or over:
+		return true
+	for e in entries:
+		if not e.pod.ai and not e.pod.out and e.lap < laps:
+			return false
+	return GameState.online_host
+
+
+func cycle_spectate(delta: int) -> bool:
+	var alive := alive_spectate_targets()
+	if alive.is_empty():
+		_set_spectate_entry(null)
+		return false
+	var idx := alive.find(spectate_entry)
+	var chosen: Entry = null
+	if idx < 0:
+		if GameState.online and delta == 0:
+			for e in alive:
+				if not e.pod.ai:
+					chosen = e
+					break
+		if chosen == null:
+			chosen = alive[0]
+	else:
+		chosen = alive[posmod(idx + delta, alive.size())]
+	_set_spectate_entry(chosen)
+	_spectate_switching = false
+	_spectate_switch_t = 0.0
+	return true
+
+
+func step_hardcore_spectator(dt: float, online_mode: bool) -> void:
+	if not GameState.hardcore or player == null or not player.pod.out:
+		return
+	if spectate_flash_t > 0.0:
+		spectate_flash_t = maxf(spectate_flash_t - dt, 0.0)
+		if spectate_flash_t <= 0.0:
+			spectate_flash_dir = 0
+	var paused := pause_menu.state != PauseMenu.CLOSED
+	if not _spectate_started:
+		_spectate_started = true
+		_spectate_delay = 1.5
+		_spectate_nav_dir = 0
+		if not over:
+			banner = Ui320.own("WRECKED", "AUSGESCHIEDEN")
+	if _spectate_delay > 0.0:
+		_spectate_delay = maxf(_spectate_delay - dt, 0.0)
+		if _spectate_delay > 0.0:
+			return
+	var alive := alive_spectate_targets()
+	if alive.is_empty():
+		_set_spectate_entry(null)
+		if not online_mode:
+			banner = Ui320.own("ALL RACERS OUT", "ALLE AUSGESCHIEDEN")
+			if _from_menu:
+				_finish_t -= dt
+				if _finish_t <= 0.0 or (not paused and Input.is_action_just_pressed("ui_accept")):
+					_return_to_menu()
+		return
+	var axis_x := Input.get_axis("steer_left", "steer_right")
+	var nav_dir := 1 if (axis_x > 0.5 or Input.is_action_pressed("ui_right")) else (
+			-1 if (axis_x < -0.5 or Input.is_action_pressed("ui_left")) else 0)
+	if spectate_entry == null:
+		cycle_spectate(0)
+		if not over:
+			banner = ""
+		_spectate_nav_dir = nav_dir
+	elif spectate_entry.pod.out:
+		if not _spectate_switching:
+			_spectate_switching = true
+			_spectate_switch_t = 1.5
+		else:
+			_spectate_switch_t = maxf(_spectate_switch_t - dt, 0.0)
+			if _spectate_switch_t <= 0.0:
+				cycle_spectate(0)
+	else:
+		_spectate_switching = false
+	if not paused:
+		if nav_dir != 0 and _spectate_nav_dir == 0:
+			if cycle_spectate(nav_dir):
+				spectate_flash_dir = nav_dir
+				spectate_flash_t = 0.18
+			_spectate_nav_dir = nav_dir
+		elif nav_dir == 0 and absf(axis_x) < 0.25 \
+				and not Input.is_action_pressed("ui_left") and not Input.is_action_pressed("ui_right"):
+			_spectate_nav_dir = 0
+	if not online_mode:
+		if not over and alive.all(func(a: Entry) -> bool: return a.lap >= laps):
+			_end_race()
+			if banner == "":
+				banner = Ui320.own("RACE OVER", "RENNEN BEENDET")
+		if _from_menu and not paused and (Input.is_action_just_pressed("ui_accept") or Input.is_action_just_pressed("ui_cancel")):
+			_return_to_menu()
+
+
+## Active racers remaining in Hardcore races (total entrants outside Hardcore).
+func alive_count() -> int:
+	if not GameState.hardcore:
+		return entries.size()
+	var n := 0
+	for e in entries:
+		if not e.pod.out:
+			n += 1
+	return n
+
+
+func _tick_elim_feed(dt: float) -> void:
+	if elim_feed.is_empty():
+		return
+	for i in range(elim_feed.size() - 1, -1, -1):
+		var ev: Dictionary = elim_feed[i]
+		ev["t"] = float(ev.get("t", 0.0)) - dt
+		if float(ev["t"]) <= 0.0:
+			elim_feed.remove_at(i)
+
+
+static func _entry_short_name(e: Entry) -> String:
+	if e == null:
+		return ""
+	var raw := String(GameState.online_player_names.get(e.owner, ""))
+	if raw.is_empty():
+		raw = GameState.pilot_name(e.pilot)
+	raw = raw.replace("~~", "")
+	var clean := ""
+	var i := 0
+	while i < raw.length():
+		if raw[i] == "~" and i + 1 < raw.length():
+			i += 3 if (raw[i + 1] == "f" or raw[i + 1] == "F") and i + 2 < raw.length() else 2
+			continue
+		clean += raw[i]
+		i += 1
+	var up := clean.strip_edges().to_upper()
+	return up.left(18) if up.length() > 18 else up
+
+
 ## Hands the scores to the hangar's results screen (state 5), which does the bookkeeping.
 ## Pods still racing get their time projected from their pace so far.
 ## swrObjJdge_TeardownRace 0x45dd80: stop the race and hand back to the menu.
@@ -933,20 +1097,21 @@ func _return_to_menu() -> void:
 	Loading.change_scene("res://scenes/menu.tscn")
 
 
-## User-requested Hardcore bounty: 100 truguts per AI retirement caused by the local player
-## (physical ram or SP Sebulba flame), strictly in Hardcore offline races, once per opponent.
+## Hardcore elimination feed (crash / engine blown / takedown / flame KO) plus
+## 100-trugut offline AI bounty for causal takedowns by the local player.
 func _on_racer_crashed(victim: Entry) -> void:
-	if not GameState.hardcore or not victim.pod.no_respawn or GameState.online:
-		return
-	if not victim.pod.ai or victim.bounty_claimed:
+	if not GameState.hardcore or not victim.pod.no_respawn:
 		return
 	var vp := victim.pod
 	var attacker: Object = null
+	var cause := "engine" if vp.death_cause == "parts" else "crash"
 	var ram_kill := vp.last_ram_by != null and (
 			(vp.death_cause == "pod" and vp.ram_age <= 3.5)
 			or (vp.ram_age <= 3.0 and vp.last_ram_strength >= 35.0))
 	if ram_kill:
 		attacker = vp.last_ram_by.get_ref()
+		if attacker != null:
+			cause = "takedown"
 	elif vp.last_flame_by != null and vp.flame_age <= 8.0:
 		var burning := false
 		for st in vp.status:
@@ -955,13 +1120,30 @@ func _on_racer_crashed(victim: Entry) -> void:
 				break
 		if vp.death_cause == "parts" or burning:
 			attacker = vp.last_flame_by.get_ref()
-	if attacker == null:
+			if attacker != null:
+				cause = "flame"
+	var killer_entry: Entry = null
+	if attacker != null:
+		for entry in entries:
+			if entry.pod == attacker:
+				killer_entry = entry
+				break
+	if killer_entry == null and cause in ["takedown", "flame"]:
+		cause = "engine" if vp.death_cause == "parts" else "crash"
+	if not victim.elim_logged:
+		victim.elim_logged = true
+		elim_feed.append({
+			victim = _entry_short_name(victim),
+			killer = _entry_short_name(killer_entry),
+			cause = cause,
+			t = 4.5,
+		})
+		while elim_feed.size() > 4:
+			elim_feed.pop_front()
+	if GameState.online or not victim.pod.ai or victim.bounty_claimed or killer_entry == null or killer_entry.pod.ai:
 		return
-	for entry in entries:
-		if entry.pod == attacker and not entry.pod.ai:
-			entry.ram_bonus += 100
-			victim.bounty_claimed = true
-			return
+	killer_entry.ram_bonus += 100
+	victim.bounty_claimed = true
 
 
 ## The judge's 'Swap' handler (463e02): 1 aborts the race ('Abrt'), 2 restarts it ('RStr').

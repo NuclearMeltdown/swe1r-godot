@@ -22,6 +22,7 @@ const KEYPAD_KEYS := ["1", "2", "3", "4", "5", "6", "7", "8", "9", "DEL", "0", "
 const RECT_BACK := Rect2(0, 420, 180, 25)
 const RECT_OK := Rect2(520, 380, 117, 93)
 const MpSessionStateScript := preload("res://scripts/mp_session_state.gd")
+const NAV_ACTIONS := [&"ui_accept", &"ui_cancel", &"ui_up", &"ui_down", &"ui_left", &"ui_right"]
 
 var subview := SubView.HOME
 var code_input := ""
@@ -42,6 +43,13 @@ var _key_flash_id := ""
 var _key_flash_t := 0.0
 var _items: Array[Dictionary] = []
 var _last_action_held := {}
+var _input_block_frames := 0
+
+
+func sync_held_input(block_frames := 2) -> void:
+	_input_block_frames = maxi(_input_block_frames, block_frames)
+	for a: StringName in NAV_ACTIONS:
+		_last_action_held[a] = Input.is_action_pressed(a)
 
 
 func _init() -> void:
@@ -60,6 +68,7 @@ func _ready() -> void:
 	if not Controls.language_changed.is_connected(_on_language_changed):
 		Controls.language_changed.connect(_on_language_changed)
 	set_subview(SubView.LOBBY if OnlineSession.in_room() else SubView.HOME)
+	sync_held_input(2)
 
 
 func set_subview(s: int) -> void:
@@ -74,6 +83,7 @@ func set_subview(s: int) -> void:
 	_rebuild_items()
 	if not _items.is_empty():
 		_focus_id = _default_focus()
+	sync_held_input(2)
 	subview_changed.emit(subview)
 	queue_redraw()
 
@@ -138,28 +148,40 @@ func _process(dt: float) -> void:
 		_browser_refresh_t -= dt
 		if _browser_refresh_t <= 0.0:
 			_refresh_browser()
+	if _input_block_frames > 0:
+		_input_block_frames -= 1
+		for a: StringName in NAV_ACTIONS:
+			_last_action_held[a] = Input.is_action_pressed(a)
+		queue_redraw()
+		return
 	_poll_navigation()
 	queue_redraw()
 
 
 func _poll_navigation() -> void:
+	var up := _just_pressed("ui_up")
+	var down := _just_pressed("ui_down")
+	var left := _just_pressed("ui_left")
+	var right := _just_pressed("ui_right")
+	var acc := _just_pressed("ui_accept")
+	var can := _just_pressed("ui_cancel")
 	if _editing_field != "":
-		if _just_pressed("ui_accept"):
+		if acc:
 			_commit_edit()
-		elif _just_pressed("ui_cancel"):
+		elif can:
 			_cancel_edit()
 		return
-	if _just_pressed("ui_up"):
+	if up:
 		_navigate(Vector2.UP)
-	elif _just_pressed("ui_down"):
+	elif down:
 		_navigate(Vector2.DOWN)
-	elif _just_pressed("ui_left"):
+	elif left:
 		_handle_lr(-1)
-	elif _just_pressed("ui_right"):
+	elif right:
 		_handle_lr(1)
-	elif _just_pressed("ui_accept"):
+	elif acc:
 		_activate_item(_focus_id)
-	elif _just_pressed("ui_cancel"):
+	elif can:
 		_handle_back()
 
 
@@ -203,6 +225,9 @@ func _handle_back() -> void:
 
 func _input(event: InputEvent) -> void:
 	if not visible:
+		return
+	if _input_block_frames > 0 and not (event is InputEventMouseMotion):
+		get_viewport().set_input_as_handled()
 		return
 	if event is InputEventMouseMotion:
 		_mouse = (event.position - _ui_off()) / _ui_scale()
@@ -587,7 +612,7 @@ func _step_item(id: String, d: int) -> void:
 			mp.set_setting("laps", wrapi(int(mp.settings.laps) - 1 + d, 0, 5) + 1)
 			sound.emit(0x58)
 		"opt_ai_speed":
-			mp.set_setting("ai_speed", wrapi(int(mp.settings.ai_speed) + d, 0, 3))
+			mp.set_setting("ai_speed", wrapi(int(mp.settings.ai_speed) + d, 0, 4))
 			sound.emit(0x58)
 
 
@@ -1116,7 +1141,7 @@ func _draw_lobby(k: Vector2) -> void:
 	_draw_stepper_row("opt_laps", Rect2(356, 233, 246, 24), _plain("M414"), str(int(s.laps)), host, k)
 	var bots_on := bool(s.bots)
 	_draw_checkbox_row("opt_bots", Rect2(356, 258, 246, 24), Ui320.own("AI Racers", "KI-Gegner"), bots_on, host, k, Ui320.own("MAX 12", "BIS 12") if bots_on else "")
-	var spd_txt := _plain("T%d" % (219 + clampi(int(s.ai_speed), 0, 2)))
+	var spd_txt := _plain(GameState.ai_speed_key(clampi(int(s.ai_speed), 0, 3)))
 	_draw_stepper_row("opt_ai_speed", Rect2(356, 283, 246, 24), Ui320.own("AI Speed", "KI-Tempo"), spd_txt, host and bots_on, k)
 	_draw_checkbox_row("opt_hardcore", Rect2(356, 308, 246, 24), "Hardcore", bool(s.hardcore), host, k)
 	var mirror_lbl := _plain("T655").trim_suffix(":").strip_edges()

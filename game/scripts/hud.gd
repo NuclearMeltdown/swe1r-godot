@@ -55,6 +55,8 @@ var _full_start_dots := PackedVector2Array()
 var _full_centre := Vector2.ZERO
 var _full_scale := 1.0
 var _sun_visibility: Array[float] = []
+var _sun_ray_frame := -1
+var _sun_ray_vis: Array[bool] = []
 var _map_cache_track: Track
 var _map_edge_caches := {}
 
@@ -232,6 +234,10 @@ func _sun_and_lensflare(dt: float) -> void:
 	var k := viewport.y / Ui320.H
 	var width := viewport.x / maxf(k, 0.001)
 	var centre := Vector2(width * 0.5, Ui320.H * 0.5)
+	var pf := Engine.get_physics_frames()
+	var refresh_rays := pf != _sun_ray_frame
+	if refresh_rays:
+		_sun_ray_frame = pf
 	for i in Scenery.sun_positions.size():
 		var alpha := 1.0
 		if i == 0 and Weather.sun_alpha >= 0:
@@ -248,9 +254,14 @@ func _sun_and_lensflare(dt: float) -> void:
 		var ray_end := camera.global_position + sun_dir * 8000.0
 		var visible_sun := not camera.is_position_behind(world_pos)
 		if visible_sun:
-			# The track owns layers 1..30; racer bodies on layer31 must not hide the sky.
-			var query := PhysicsRayQueryParameters3D.create(camera.global_position, ray_end, 0x3fffffff)
-			visible_sun = get_viewport().world_3d.direct_space_state.intersect_ray(query).is_empty()
+			if i >= _sun_ray_vis.size():
+				_sun_ray_vis.resize(i + 1)
+				refresh_rays = true
+			if refresh_rays:
+				# The track owns layers 1..30; racer bodies on layer31 must not hide the sky.
+				var query := PhysicsRayQueryParameters3D.create(camera.global_position, ray_end, 0x3fffffff)
+				_sun_ray_vis[i] = get_viewport().world_3d.direct_space_state.intersect_ray(query).is_empty()
+			visible_sun = _sun_ray_vis[i]
 		if i >= _sun_visibility.size(): _sun_visibility.append(0.0)
 		_sun_visibility[i] = move_toward(_sun_visibility[i], 1.0 if visible_sun else 0.0, dt * 8.0)
 		alpha *= _sun_visibility[i]

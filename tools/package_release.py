@@ -20,7 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "swe1r-godot"
 VERSION_FILE = ROOT / "VERSION"
-DEFAULT_VERSION = ("v" + VERSION_FILE.read_text(encoding="utf-8").strip()) if VERSION_FILE.is_file() else "v0.2.3"
+DEFAULT_VERSION = ("v" + VERSION_FILE.read_text(encoding="utf-8").strip()) if VERSION_FILE.is_file() else "v0.2.4"
 
 COMMON_ROOT_FILES = [
     ".gitignore",

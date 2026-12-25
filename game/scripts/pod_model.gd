@@ -1360,7 +1360,29 @@ static var _plasma_shader: Shader
 static var _contrail_shader: Shader
 static var _fire_vol_shader: Shader
 static var _explosion_shader: Shader
+static var _coupling_shader_shared: Shader
 static var _fire_box_mesh: BoxMesh
+
+
+static func prewarm_shaders() -> void:
+	if _fire_box_mesh == null:
+		_fire_box_mesh = BoxMesh.new()
+		_fire_box_mesh.size = Vector3.ONE
+	if _plasma_shader == null:
+		_plasma_shader = Shader.new()
+		_plasma_shader.code = VOLUMETRIC_EXHAUST_SHADER
+	if _contrail_shader == null:
+		_contrail_shader = Shader.new()
+		_contrail_shader.code = VOLUMETRIC_CONTRAIL_SHADER
+	if _fire_vol_shader == null:
+		_fire_vol_shader = Shader.new()
+		_fire_vol_shader.code = VOLUMETRIC_FIRE_SHADER
+	if _explosion_shader == null:
+		_explosion_shader = Shader.new()
+		_explosion_shader.code = VOLUMETRIC_EXPLOSION_SHADER
+	if _coupling_shader_shared == null:
+		_coupling_shader_shared = Shader.new()
+		_coupling_shader_shared.code = VOLUMETRIC_COUPLING_SHADER
 
 var _lean := Node3D.new()                # carries the bank (tiltAngle)
 var _origs: Array[OrigModel] = []       # pod model, cockpit model
@@ -1368,6 +1390,7 @@ var _turners: Array[Node3D] = []         # left engine, right engine, cockpit, s
 var _pairs: Array = []                   # [second-pair turner, engine turner it follows]
 var _pivots: Array[Vector3] = []         # part centre in _lean space
 var _parent_xf: Array[Transform3D] = []  # turner parent space -> _lean space
+var _parent_xf_inv: Array[Transform3D] = []
 var _d: Array[Transform3D] = []          # this frame's motion per part, _lean space
 var _exhausts: Array[Node3D] = []        # left, right (then R2, L2): light at the nozzle
 var _ex_base: Array[Transform3D] = []
@@ -1487,7 +1510,34 @@ var _shadow_meshes: Array[GeometryInstance3D] = []
 var _shadow_on := true
 var _any_fire_trail_active := false
 var _ex_parts_init := false
+var _ex_parts_zeroed := false
+var _trail_fire_grown := false
 var _fire_nodes_tmp := []
+
+
+func _ready() -> void:
+	set_process(false)
+
+
+func _sync_proc_active() -> void:
+	var on := _hull_burn_mask[0] != 0 or _hull_burn_mask[1] != 0 \
+			or _trails_interp_driven or _trail_active_tris > 0 or _any_fire_trail_active \
+			or (_flame_box != null and _flame_box.visible)
+	if not on:
+		for fb: MeshInstance3D in _fire_boxes:
+			if fb != null and fb.visible:
+				on = true
+				break
+	if not on:
+		for hb_list: Array in _hull_breaches:
+			for b: Dictionary in hb_list:
+				var bx := b.box as MeshInstance3D
+				if bx != null and bx.visible:
+					on = true
+					break
+			if on:
+				break
+	set_process(on)
 
 
 func _init() -> void:
@@ -2327,11 +2377,12 @@ func _hide_stray_exhaust_sprites() -> void:
 # throttle, halved while sliding, a fifth on a side under repair, averaged with the last frame.
 # Discs: 1–1.2 wide, times the power below 0.25, turning 30°/s. Cones: power × 1–1.25 long,
 # 3.5–4.2 on boost; the texture runs 0.11 of its width per frame (whole texels).
-func _exhaust(pod: Pod) -> void:
+func _exhaust(pod: Pod, cam: Camera3D = null, d2_cam := -1.0, behind_cam := false) -> void:
 	# 46f2c0 has no race-state gate; on the grid the original's throttle is still 0 (its control
 	# code does not run yet, ours sets the 0.1 idle), so the nozzles stay dark until 'Go'.
 	if pod.locked:
 		_ex_parts_init = false
+		_ex_parts_zeroed = false
 		_side_p = Vector2.ZERO
 		for e: Array in _ex_parts:
 			e[0].visible = false
@@ -2366,15 +2417,18 @@ func _exhaust(pod: Pod) -> void:
 	elif pod.heat < 45.0:
 		cone_tint = cone_tint.lerp(Color(1.0, 0.22, 0.10), clampf((45.0 - pod.heat) / 35.0, 0.0, 1.0))
 	var q_fx := clampi(Controls.graphics_quality, 0, 2)
-	var light_d := 45.0 if q_fx == 0 else (60.0 if q_fx == 1 else 70.0)
+	var light_d := (30.0 if q_fx == 0 else (42.0 if q_fx == 1 else 55.0)) if pod.ai else (45.0 if q_fx == 0 else (60.0 if q_fx == 1 else 70.0))
 	var ex_start := 45.0 if q_fx == 0 else (55.0 if q_fx == 1 else 65.0)
 	var ex_span := 35.0 if q_fx == 0 else (40.0 if q_fx == 1 else 45.0)
-	var light_cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var d2_cam := light_cam.global_position.distance_squared_to(pod.global_position) if light_cam != null else 0.0
-	var light_near := light_cam == null or d2_cam <= light_d * light_d
-	var ex_fade := 1.0 if light_cam == null else clampf(1.0 - (sqrt(d2_cam) - ex_start) / ex_span, 0.0, 1.0)
+	var light_cam := cam if d2_cam >= 0.0 else (get_viewport().get_camera_3d() if is_inside_tree() else null)
+	var d2 := d2_cam if d2_cam >= 0.0 else (light_cam.global_position.distance_squared_to(pod.global_position) if light_cam != null else 0.0)
+	var is_behind := behind_cam if d2_cam >= 0.0 else (pod.ai and light_cam != null and d2 > 20.0 * 20.0 and light_cam.is_position_behind(pod.global_position))
+	var light_near := light_cam == null or (d2 <= light_d * light_d and (not pod.ai or d2 <= 20.0 * 20.0 or not is_behind))
+	var ex_fade := 1.0 if light_cam == null else clampf(1.0 - (sqrt(d2) - ex_start) / ex_span, 0.0, 1.0)
 	if ex_fade > 0.01 or not _ex_parts_init:
 		_ex_parts_init = true
+		var need_zero := not _ex_parts_zeroed
+		_ex_parts_zeroed = true
 		for e: Array in _ex_parts:
 			var pw: float = _side_p[e[3]]
 			var mats: Array[ShaderMaterial] = e[6]
@@ -2402,10 +2456,12 @@ func _exhaust(pod: Pod) -> void:
 				b.z *= sc
 				for mat in mats:
 					mat.set_shader_parameter("prim", Vector4(1.0, 1.0, 1.0, a))
+			if need_zero:
+				for mat in mats:
+					mat.set_shader_parameter("emission_boost", 0.0)
+					mat.set_shader_parameter("opacity", 0.0)
 			for mat in mats:
-				mat.set_shader_parameter("emission_boost", 0.0)
 				mat.set_shader_parameter("tint", Vector3(cone_tint.r, cone_tint.g, cone_tint.b))
-				mat.set_shader_parameter("opacity", 0.0)
 			e[1].set_node_basis(e[2], b)
 			var n: Node3D = e[0]
 			n.visible = true
@@ -2487,10 +2543,7 @@ func _exhaust(pod: Pod) -> void:
 			cmat.set_shader_parameter("idle_glow", lerpf(0.55, 1.0, off_t))
 			cmat.set_shader_parameter("plume_amt", plume_amt)
 			var eff_plug_l := ov if is_gasgano_plug else plug_l
-			cmat.set_shader_parameter("ring_inner", ring_in)
 			cmat.set_shader_parameter("plug_frac", clampf(eff_plug_l / maxf(jet_l, 0.01), 0.0, 0.78) if (is_gasgano_plug or (ring_in > 0.05 and plug_l > 0.08)) else 0.0)
-			cmat.set_shader_parameter("nozzle_shape", ent.shape)
-			cmat.set_shader_parameter("box_pad", box_pad)
 
 
 ## Physical 3D volumetric raymarched engine fire: fitted cleanly to each pod's nozzle mouth & aspect,
@@ -2550,13 +2603,14 @@ func _pick_primary_fire_spot(side: int) -> Dictionary:
 	return {pos = chosen.pos, nrm = chosen.nrm, zone = chosen.zone, active = true}
 
 
-func _engine_fire(pod: Pod, dt: float) -> void:
+func _engine_fire(pod: Pod, dt: float, cam: Camera3D = null, d2_cam := -1.0) -> void:
 	var kill := pod.dead or pod.invincible or pod.exploding
 	var pod_world_vel := pod.velocity_dir * Pod.UNIT
 	var air_speed := pod_world_vel.length()
 	var wind_t := clampf(air_speed / 55.0, 0.0, 1.0)
-	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var near_cam := cam == null or cam.global_position.distance_squared_to(pod.global_position) <= 180.0 * 180.0
+	var eff_cam := cam if d2_cam >= 0.0 else (get_viewport().get_camera_3d() if is_inside_tree() else null)
+	var d2 := d2_cam if d2_cam >= 0.0 else (eff_cam.global_position.distance_squared_to(pod.global_position) if eff_cam != null else 0.0)
+	var near_cam := eff_cam == null or d2 <= 180.0 * 180.0
 	for side in 2:
 		var burning := false
 		for k in 3:
@@ -2796,10 +2850,31 @@ func _sync_hull_fire_spots(side: int) -> void:
 
 
 func _process(delta: float) -> void:
-	for side in 2:
-		if _hull_burn_mask[side] != 0:
-			_sync_hull_fire_spots(side)
-	_sync_interpolated_fx(delta)
+	var has_burn := _hull_burn_mask[0] != 0 or _hull_burn_mask[1] != 0
+	if has_burn:
+		for side in 2:
+			if _hull_burn_mask[side] != 0:
+				_sync_hull_fire_spots(side)
+	var any_fx := _trails_interp_driven or _trail_active_tris > 0 or _any_fire_trail_active \
+			or (_flame_box != null and _flame_box.visible)
+	if not any_fx:
+		for fb: MeshInstance3D in _fire_boxes:
+			if fb != null and fb.visible:
+				any_fx = true
+				break
+	if not any_fx:
+		for hb_list: Array in _hull_breaches:
+			for b: Dictionary in hb_list:
+				var bx := b.box as MeshInstance3D
+				if bx != null and bx.visible:
+					any_fx = true
+					break
+			if any_fx:
+				break
+	if any_fx:
+		_sync_interpolated_fx(delta)
+	elif not has_burn:
+		set_process(false)
 
 
 func _sync_interpolated_fx(delta: float) -> void:
@@ -3081,6 +3156,8 @@ func _upload_fire_vol(sim: FirePlumeSim, box: MeshInstance3D, mat: ShaderMateria
 	mat.set_shader_parameter("noise_scale", n_scale)
 	mat.set_shader_parameter("up_dir", up_v)
 	box.visible = true
+	if is_inside_tree():
+		set_process(true)
 
 
 func fire_node_world_pos(side: int, sim: FirePlumeSim, k: int) -> Vector3:
@@ -3175,7 +3252,7 @@ func flame_origin(pod: Pod) -> Vector3:
 	return p + 5.0 * b.x * Pod.UNIT
 
 
-func _flame_fire(pod: Pod, dt: float) -> void:
+func _flame_fire(pod: Pod, dt: float, cam: Camera3D = null, d2_cam := -1.0) -> void:
 	if _flame.is_empty() or not _flame.on:
 		if _flame_box:
 			_flame_box.visible = false
@@ -3200,8 +3277,9 @@ func _flame_fire(pod: Pod, dt: float) -> void:
 	var pod_world_vel := pod.velocity_dir * Pod.UNIT
 	var air_speed := pod_world_vel.length()
 	var wind_t := clampf(air_speed / 28.0, 0.0, 1.0)
-	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var near_cam := cam == null or cam.global_position.distance_squared_to(pod.global_position) <= 180.0 * 180.0
+	var eff_cam := cam if d2_cam >= 0.0 else (get_viewport().get_camera_3d() if is_inside_tree() else null)
+	var d2 := d2_cam if d2_cam >= 0.0 else (eff_cam.global_position.distance_squared_to(pod.global_position) if eff_cam != null else 0.0)
+	var near_cam := eff_cam == null or d2 <= 180.0 * 180.0
 	var right_dir := pod.global_basis.x.normalized()
 	var eng_back := pod.global_basis.z.normalized()
 	var nozzle_world := pod.global_position + (-pod.global_basis.z + 5.0 * pod.global_basis.x) * Pod.UNIT
@@ -3338,6 +3416,17 @@ func _spawn_debris(index: int, pod: Pod) -> void:
 	var world := get_tree().current_scene as Node3D
 	if world == null:
 		return
+	if pod.ai and not pod.no_respawn:
+		var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+		if cam != null:
+			var d2 := cam.global_position.distance_squared_to(pod.global_position)
+			if d2 > 140.0 * 140.0 or (d2 > 30.0 * 30.0 and cam.is_position_behind(pod.global_position)):
+				source.visible = false
+				_debris_emitted[index] = 1
+				for i in _exhausts.size():
+					if _ex_turner[i] == index:
+						_exhausts[i].visible = false
+				return
 	set_cockpit_ego_hidden(false)
 	var mask := pod.track.collision_mask_for(pod.collision_toggles) if pod.track else 1
 	var debris_vel := _last_live_vel if _last_live_vel.length_squared() > 0.25 else (pod.velocity_dir * Pod.UNIT)
@@ -3597,7 +3686,8 @@ func _ensure_trail_mesh() -> void:
 	_trail_mat = ShaderMaterial.new()
 	_trail_mat.shader = _contrail_shader
 	_trail_mat.render_priority = 2
-	_trail_max_segs = (maxi(_exhausts.size(), 2) + 8) * CONTRAIL_MAX_PTS
+	_trail_max_segs = maxi(_exhausts.size(), 2) * 64
+	_trail_fire_grown = false
 	_trail_buf.resize(_trail_max_segs * CONTRAIL_MM_STRIDE)
 	_tmp_pts.resize(CONTRAIL_MAX_PTS + 1)
 	_tmp_tang.resize(CONTRAIL_MAX_PTS + 1)
@@ -3624,6 +3714,31 @@ func _ensure_trail_mesh() -> void:
 	add_child(_trail_mi)
 
 
+func _grow_trail_mesh_for_fire() -> void:
+	if _trail_fire_grown or _trail_mi == null or _trail_mi.multimesh == null:
+		return
+	_trail_fire_grown = true
+	_trail_max_segs = (maxi(_exhausts.size(), 2) + 8) * CONTRAIL_MAX_PTS
+	_trail_buf.resize(_trail_max_segs * CONTRAIL_MM_STRIDE)
+	_trail_mi.multimesh.instance_count = _trail_max_segs
+
+
+func _clear_trails() -> void:
+	for tr: ContrailTrack in _trails:
+		tr.clear()
+	for ft: ContrailTrack in _fire_trails:
+		ft.clear()
+	for i in _trail_emit_cfg.size():
+		_trail_emit_cfg[i] = {active = false}
+	for i in _fire_emit_cfg.size():
+		_fire_emit_cfg[i] = {active = false}
+	if _trail_mi != null and _trail_mi.multimesh != null:
+		_trail_mi.multimesh.visible_instance_count = 0
+	_trail_active_tris = 0
+	_trails_interp_driven = false
+	_any_fire_trail_active = false
+
+
 func _exhaust_smoke_color(pod: Pod, side: int) -> Dictionary:
 	var side_dmg := pod.damage_left if side == 0 else pod.damage_right
 	var heat_t := clampf((100.0 - pod.heat) / 100.0, 0.0, 1.0)
@@ -3640,12 +3755,13 @@ func _exhaust_smoke_color(pod: Pod, side: int) -> Dictionary:
 	return {col = col, hot = hotness, burning = side_burning}
 
 
-func _exhaust_smoke(pod: Pod, dt: float) -> void:
+func _exhaust_smoke(pod: Pod, dt: float, cam: Camera3D = null, d2_cam := -1.0) -> void:
 	var q_fx := clampi(Controls.graphics_quality, 0, 2)
 	var trail_start := 110.0 if q_fx == 0 else (165.0 if q_fx == 1 else 220.0)
 	var trail_span := 70.0 if q_fx == 0 else (95.0 if q_fx == 1 else 120.0)
-	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var cam_dist := cam.global_position.distance_to(pod.global_position) if cam != null else 0.0
+	var eff_cam := cam if d2_cam >= 0.0 else (get_viewport().get_camera_3d() if is_inside_tree() else null)
+	var d2 := d2_cam if d2_cam >= 0.0 else (eff_cam.global_position.distance_squared_to(pod.global_position) if eff_cam != null else 0.0)
+	var cam_dist := sqrt(d2) if eff_cam != null else 0.0
 	var trail_fade := clampf(1.0 - (cam_dist - trail_start) / trail_span, 0.0, 1.0)
 	var active := not pod.locked and not pod.dead and not pod.exploding and cam_dist <= (trail_start + trail_span + 20.0) and not _exhausts.is_empty()
 	if _trails.size() != _exhausts.size():
@@ -3663,24 +3779,14 @@ func _exhaust_smoke(pod: Pod, dt: float) -> void:
 			_fire_trails.append(ContrailTrack.new())
 			_fire_emit_cfg.append({})
 	if not active:
-		for tr: ContrailTrack in _trails:
-			tr.clear()
-		for ft: ContrailTrack in _fire_trails:
-			ft.clear()
-		for i in _trail_emit_cfg.size():
-			_trail_emit_cfg[i] = {active = false}
-		for i in _fire_emit_cfg.size():
-			_fire_emit_cfg[i] = {active = false}
-		if _trail_mi != null and _trail_mi.multimesh != null:
-			_trail_mi.multimesh.visible_instance_count = 0
-		_trail_active_tris = 0
-		_trails_interp_driven = false
-		_any_fire_trail_active = false
+		_clear_trails()
 		return
 	_ensure_trail_mesh()
 	_trail_mat.set_shader_parameter("dist_fade", trail_fade)
-	var interp_driven := is_inside_tree() and get_tree().physics_interpolation and pod.is_physics_processing()
+	var interp_driven := (not pod.ai) and is_inside_tree() and get_tree().physics_interpolation and pod.is_physics_processing()
 	_trails_interp_driven = interp_driven
+	if interp_driven:
+		set_process(true)
 	var boost := pod.boosting or pod.start_boost
 	var actual_speed := pod.velocity_dir.length()
 	var spd_t := clampf(actual_speed / 250.0, 0.0, 1.0)
@@ -3840,6 +3946,8 @@ func _step_hull_fire_smoke(pod: Pod, dt: float, actual_speed: float, spd_t: floa
 			if ft.has_live or ft.count >= 2:
 				any_ft = true
 	_any_fire_trail_active = any_ft
+	if any_ft:
+		_grow_trail_mesh_for_fire()
 
 
 func _append_trail_track(tr: ContrailTrack, fallback_back: Vector3, segs: int, interp_frac := 1.0) -> int:
@@ -4165,7 +4273,7 @@ func _add_eye(cockpit: Node3D, puppet: int) -> void:
 		rest_eye_local = Vector3(b.get_center().x, tops[1] + 0.35 * Pod.UNIT, head.z + 0.40 * Pod.UNIT)
 	else:
 		rest_eye_local = Vector3(head.x, head.y + EYE_HEAD * Pod.UNIT, head.z)
-	eye.transform = _parent_xf[2].affine_inverse() * Transform3D(Basis.IDENTITY, rest_eye_local)
+	eye.transform = _parent_xf_inv[2] * Transform3D(Basis.IDENTITY, rest_eye_local)
 	var enclosed: bool = not underslung and float(tops[0]) > -INF and float(tops[1]) > head.y + 0.5 * Pod.UNIT
 	_prepare_cockpit_ego_clip(cockpit, skin, skin_ids, rest_eye_local, EGO_CLIP_SLOPE_CANOPY if enclosed else EGO_CLIP_SLOPE)
 
@@ -4421,7 +4529,9 @@ func _add_turner(n: Node3D) -> void:
 	w.add_child(n)
 	_turners.append(w)
 	_pivots.append(_box(n, _lean).get_center())
-	_parent_xf.append(_rel(parent, _lean))
+	var pxf := _rel(parent, _lean)
+	_parent_xf.append(pxf)
+	_parent_xf_inv.append(pxf.affine_inverse())
 	_d.append(Transform3D.IDENTITY)
 
 
@@ -4457,9 +4567,10 @@ func _binder_model(parent: Node3D) -> OrigModel:
 		mi.visible = false
 	beam.set_emission_boost(2.4)
 	parent.add_child(beam)
-	if _coupling_shader == null:
-		_coupling_shader = Shader.new()
-		_coupling_shader.code = VOLUMETRIC_COUPLING_SHADER
+	if _coupling_shader_shared == null:
+		_coupling_shader_shared = Shader.new()
+		_coupling_shader_shared.code = VOLUMETRIC_COUPLING_SHADER
+	_coupling_shader = _coupling_shader_shared
 	if _fire_box_mesh == null:
 		_fire_box_mesh = BoxMesh.new()
 		_fire_box_mesh.size = Vector3.ONE
@@ -4651,8 +4762,10 @@ func animate(pod: Pod, dt: float) -> void:
 	var q_fx := clampi(Controls.graphics_quality, 0, 2)
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	var d2_cam := cam.global_position.distance_squared_to(pod.global_position) if cam != null else 0.0
-	var shadow_d := 65.0 if q_fx == 0 else (140.0 if q_fx == 1 else 250.0)
-	var want_shadow := (not pod.ai) or cam == null or d2_cam <= shadow_d * shadow_d
+	var behind_cam := pod.ai and cam != null and d2_cam > 25.0 * 25.0 and cam.is_position_behind(pod.global_position)
+	var far_off := pod.ai and cam != null and (d2_cam > 180.0 * 180.0 or (d2_cam > 28.0 * 28.0 and behind_cam))
+	var shadow_d := (39.0 if _shadow_on else 35.0) if q_fx == 0 else ((59.0 if _shadow_on else 55.0) if q_fx == 1 else (79.0 if _shadow_on else 75.0))
+	var want_shadow := (not pod.ai) or cam == null or (d2_cam <= shadow_d * shadow_d and not behind_cam)
 	if want_shadow != _shadow_on:
 		_shadow_on = want_shadow
 		var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if want_shadow else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -4664,15 +4777,28 @@ func animate(pod: Pod, dt: float) -> void:
 		if live_v.length_squared() < 0.25 and absf(pod.speed_value) > 1.0:
 			live_v = -pod.global_basis.z * (pod.speed_value * Pod.UNIT)
 		_last_live_vel = live_v if live_v.length_squared() >= 0.25 else Vector3.ZERO
-	for i in _d.size():
-		_d[i] = Transform3D.IDENTITY
-	_bank(pod, dt)
-	_engines(pod, dt)
-	_cockpit(pod, dt)
+	var skip_rig := far_off and not pod.dead and not pod.exploding and pod.exploded_side == 0 and not _debris_was_dead
+	if not skip_rig:
+		for i in _d.size():
+			_d[i] = Transform3D.IDENTITY
+		_bank(pod, dt)
+		_engines(pod, dt)
+		_cockpit(pod, dt)
+	else:
+		_spring_on = false
 	var steer_d := 45.0 if q_fx == 0 else (80.0 if q_fx == 1 else 130.0)
-	if not pod.ai or cam == null or d2_cam <= steer_d * steer_d:
+	if not far_off and (not pod.ai or cam == null or d2_cam <= steer_d * steer_d):
 		_steer(pod, dt)
-	_exhaust(pod)
+	if not far_off:
+		_exhaust(pod, cam, d2_cam, behind_cam)
+	else:
+		for core in _ex_cores:
+			if core.visible:
+				core.visible = false
+		for l in _lights:
+			if l.visible:
+				l.visible = false
+				l.light_energy = 0.0
 
 	# Dead or invincible: the pod's lighting runs a 4 Hz sawtooth from bright to black.
 	var k := 1.0
@@ -4690,38 +4816,55 @@ func animate(pod: Pod, dt: float) -> void:
 				cmat.set_shader_parameter("fade", k)
 	_spin_out(pod, pod.exploded_side, dt)
 	_update_debris(pod)
-	# second pair: the same turn as its engine, about its own centre, and the same shift
-	for p: Array in _pairs:
-		var e: Transform3D = _d[p[1]]
-		var shift := e.origin - (_pivots[p[1]] - e.basis * _pivots[p[1]])
-		_d[p[0]] = Transform3D(e.basis, _pivots[p[0]] - e.basis * _pivots[p[0]] + shift)
-		_turners[p[0]].visible = _turners[p[1]].visible
-	for i in _turners.size():
-		_turners[i].transform = _parent_xf[i].affine_inverse() * _d[i] * _parent_xf[i]
-	for i in _exhausts.size():
-		_exhausts[i].transform = _d[_ex_turner[i]] * _ex_base[i]
-		if i >= 2:
-			_exhausts[i].visible = _turners[_ex_turner[i]].visible
-	for s_idx in mini(_eng_fx_mounts.size(), _d.size()):
-		_eng_fx_mounts[s_idx].transform = _d[s_idx]
-		if s_idx < _turners.size():
-			_eng_fx_mounts[s_idx].visible = _turners[s_idx].visible
-	if not _fire_eng.is_empty():
-		_engine_fire(pod, dt)
-	_exhaust_smoke(pod, dt)
-	var cable_d := 65.0 if q_fx == 0 else (100.0 if q_fx == 1 else 140.0)
-	if not _cables.is_empty() and (not pod.ai or cam == null or d2_cam <= cable_d * cable_d):
-		_stretch_cables(pod)
-	if not _binders.is_empty():
-		_place_binders(pod)
-	for light: OmniLight3D in _binder_lights:
-		if light.visible:
-			light.global_position = (light.get_parent() as Node3D).global_position
-	if not _fire_eng.is_empty():
-		_flame_fire(pod, dt)
-		_crash_fire(pod, dt)
-		_scrape_sparks(pod)
+	if not skip_rig:
+		# second pair: the same turn as its engine, about its own centre, and the same shift
+		for p: Array in _pairs:
+			var e: Transform3D = _d[p[1]]
+			var shift := e.origin - (_pivots[p[1]] - e.basis * _pivots[p[1]])
+			_d[p[0]] = Transform3D(e.basis, _pivots[p[0]] - e.basis * _pivots[p[0]] + shift)
+			_turners[p[0]].visible = _turners[p[1]].visible
+		for i in _turners.size():
+			_turners[i].transform = _parent_xf_inv[i] * _d[i] * _parent_xf[i]
+		for i in _exhausts.size():
+			_exhausts[i].transform = _d[_ex_turner[i]] * _ex_base[i]
+			if i >= 2:
+				_exhausts[i].visible = _turners[_ex_turner[i]].visible
+		for s_idx in mini(_eng_fx_mounts.size(), _d.size()):
+			_eng_fx_mounts[s_idx].transform = _d[s_idx]
+			if s_idx < _turners.size():
+				_eng_fx_mounts[s_idx].visible = _turners[s_idx].visible
+	if not far_off:
+		if not _fire_eng.is_empty():
+			_engine_fire(pod, dt, cam, d2_cam)
+		_exhaust_smoke(pod, dt, cam, d2_cam)
+		var cable_d := 65.0 if q_fx == 0 else (100.0 if q_fx == 1 else 140.0)
+		if not _cables.is_empty() and (not pod.ai or cam == null or d2_cam <= cable_d * cable_d):
+			_stretch_cables(pod, cam, d2_cam)
+		if not _binders.is_empty():
+			_place_binders(pod, cam, d2_cam, behind_cam)
+		for light: OmniLight3D in _binder_lights:
+			if light.visible:
+				light.global_position = (light.get_parent() as Node3D).global_position
+		if not _fire_eng.is_empty():
+			_flame_fire(pod, dt, cam, d2_cam)
+			_crash_fire(pod, dt)
+			_scrape_sparks(pod)
+	else:
+		_clear_trails()
+		for ent: Dictionary in _coupling_entries:
+			var bx := ent.box as MeshInstance3D
+			if bx.visible:
+				bx.visible = false
+		for bd: Array in _binders:
+			for mi: Node3D in (bd[0] as Node3D).get_children():
+				if mi.visible:
+					mi.visible = false
+		for light: OmniLight3D in _binder_lights:
+			if light.visible:
+				light.visible = false
+				light.light_energy = 0.0
 	_update_explosions(dt)
+	_sync_proc_active()
 
 
 ## Scrape sparks, model 49 (pod parts 0x41/0x42). swrRace_SetupScrapeSpray 0x477850 lays
@@ -4799,16 +4942,17 @@ func _edge_push(p: Vector3) -> Vector3:
 # x = d × y scaled 0.2. It lights s = G² after the start (hidden below 0.01), runs out to full
 # length by 8s and to full width by 0.1s. The original's G counts from the pre-race sweep,
 # staggered 0.1 s per racer; here the model's own clock.
-func _place_binders(pod: Pod = null) -> void:
+func _place_binders(pod: Pod = null, cam_in: Camera3D = null, d2_in := -1.0, behind_in := false) -> void:
 	var q_fx := clampi(Controls.graphics_quality, 0, 2)
 	var binder_start := 45.0 if q_fx == 0 else (65.0 if q_fx == 1 else 75.0)
 	var binder_span := 30.0 if q_fx == 0 else (40.0 if q_fx == 1 else 50.0)
-	var binder_light_d2 := 1600.0 if q_fx == 0 else (3025.0 if q_fx == 1 else 4900.0)
-	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var d2_cam := cam.global_position.distance_squared_to(global_position) if cam != null else 0.0
+	var binder_light_d2 := (900.0 if q_fx == 0 else (1600.0 if q_fx == 1 else 2500.0)) if (pod != null and pod.ai) else (1600.0 if q_fx == 0 else (3025.0 if q_fx == 1 else 4900.0))
+	var cam := cam_in if d2_in >= 0.0 else (get_viewport().get_camera_3d() if is_inside_tree() else null)
+	var d2_cam := d2_in if d2_in >= 0.0 else (cam.global_position.distance_squared_to(global_position) if cam != null else 0.0)
 	var d_cam := sqrt(d2_cam) if cam != null else 0.0
 	var dist_fade := 1.0 if cam == null else clampf(1.0 - (d_cam - binder_start) / binder_span, 0.0, 1.0)
-	var light_near := cam == null or d2_cam <= binder_light_d2
+	var is_behind := behind_in if d2_in >= 0.0 else (pod != null and pod.ai and cam != null and d2_cam > 20.0 * 20.0 and cam.is_position_behind(global_position))
+	var light_near := cam == null or (d2_cam <= binder_light_d2 and (pod == null or not pod.ai or d2_cam <= 20.0 * 20.0 or not is_behind))
 	if dist_fade <= 0.01 and cam != null:
 		for ent: Dictionary in _coupling_entries:
 			(ent.box as MeshInstance3D).visible = false
@@ -4867,14 +5011,15 @@ func _place_binders(pod: Pod = null) -> void:
 # swrRace_BuildStretchedQuad 0x46f0e0: each cable runs from its point on the cockpit to its point
 # on the engine; x = y × world up, unnormalized, so a steep cable thins; z = x × y. The original
 # hides them beyond 75 units from the camera, here they stay.
-func _stretch_cables(pod: Pod) -> void:
+func _stretch_cables(pod: Pod, cam_in: Camera3D = null, d2_in := -1.0) -> void:
 	var root := _origs[0]._root
 	var up := (root.global_basis.inverse() * Vector3.UP).normalized()
 	var ce: Array = CABLE_ENDS[_row]
 	var cxf := _rel(_cockpit_part, root)
 	# DeformPoddConnectionMesh: the sag fades out with the camera distance (racer +0x1998, units)
-	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var dist := float(int(cam.global_position.distance_to(global_position) / Pod.UNIT)) if cam else 1e9
+	var cam := cam_in if d2_in >= 0.0 else (get_viewport().get_camera_3d() if is_inside_tree() else null)
+	var d_m := sqrt(d2_in) if d2_in >= 0.0 else (cam.global_position.distance_to(global_position) if cam != null else 1e9)
+	var dist := float(int(d_m / Pod.UNIT)) if cam != null else 1e9
 	var near := 1.0 - (dist / 50.0) ** 2 if dist < 50.0 else 0.0
 	for c: Array in _cables:
 		var n: Node3D = c[0]

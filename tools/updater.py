@@ -55,7 +55,7 @@ def read_current_version(root: Path) -> str:
         val = vf.read_text(encoding="utf-8").strip().lstrip("vV")
         if val:
             return val
-    return "0.2.3"
+    return "0.2.4"
 
 
 def parse_version(raw: str) -> tuple[tuple[int, ...], int, str]:

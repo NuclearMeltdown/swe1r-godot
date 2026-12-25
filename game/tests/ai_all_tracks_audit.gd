@@ -146,6 +146,9 @@ func _setup_after_build() -> void:
 			start_boost_ok = false,
 			ram_starts = 0,
 			_last_ram = null,
+			_last_n0 = pod.cursor.n0 if pod.cursor else -1,
+			actual_forks = {},
+			actual_fork_counts = {},
 			_was_crashed = false,
 			_win_pos = pod.global_position,
 			_win_t = 0.0,
@@ -199,6 +202,25 @@ func _physics_process(dt: float) -> void:
 
 		if st.finished or st.out:
 			continue
+
+		if pod.cursor != null:
+			var cur_n0 := pod.cursor.n0
+			var prev_n0 := int(st._last_n0)
+			if cur_n0 != prev_n0:
+				if prev_n0 >= 0 and _race.track.next_count(prev_n0) > 1:
+					for bi in _race.track.next_count(prev_n0):
+						if _race.track.next_of(prev_n0, bi) == cur_n0:
+							var af: Dictionary = st.actual_forks
+							af[str(prev_n0)] = bi
+							var afc: Dictionary = st.actual_fork_counts
+							var fk := str(prev_n0)
+							if not afc.has(fk):
+								afc[fk] = [0, 0]
+							var cnts: Array = afc[fk]
+							if bi >= 0 and bi < cnts.size():
+								cnts[bi] = int(cnts[bi]) + 1
+							break
+				st._last_n0 = cur_n0
 
 		if pod.out:
 			st.out = true
@@ -520,6 +542,8 @@ func _finish_and_quit() -> void:
 			start_boost_ok = bool(st.start_boost_ok),
 			ram_starts = int(st.ram_starts),
 			forks = forks_clean,
+			actual_forks = st.actual_forks,
+			actual_fork_counts = st.actual_fork_counts,
 		})
 
 	finish_times.sort()

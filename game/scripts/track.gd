@@ -1629,23 +1629,35 @@ func mesh_of(hit: Dictionary) -> int:
 	return _tri_mesh[start + hit.face_index]
 
 
+## Builds TriangleMesh acceleration structures for all meshes referenced by spline samples
+## during loading, eliminating first-contact hitches during gameplay.
+func prewarm_mesh_shapes() -> void:
+	for m in samples:
+		if m >= 0 and m < _mesh_tris.size() and not _mesh_shape.has(m):
+			_build_mesh_shape(m)
+
+
+func _build_mesh_shape(m: int) -> void:
+	var tris: Array = _mesh_tris[m]
+	var tm: TriangleMesh = null
+	if not tris.is_empty():
+		var f := PackedVector3Array()
+		f.resize(tris.size() * 3)
+		for j in tris.size():
+			for k in 3:
+				var o: int = tris[j] * 9 + k * 3
+				f[j * 3 + k] = Vector3(_coll[o], _coll[o + 1], _coll[o + 2]) / Pod.UNIT
+		tm = TriangleMesh.new()
+		tm.create_from_faces(f)
+	_mesh_shape[m] = tm
+
+
 ## Ray against one mesh only (pod units), both faces; {} on a miss.
 func ray_mesh(m: int, from: Vector3, dir: Vector3) -> Dictionary:
 	if m < 0 or m >= _mesh_tris.size():
 		return {}
 	if not _mesh_shape.has(m):
-		var tris: Array = _mesh_tris[m]
-		var tm: TriangleMesh = null
-		if not tris.is_empty():
-			var f := PackedVector3Array()
-			f.resize(tris.size() * 3)
-			for j in tris.size():
-				for k in 3:
-					var o: int = tris[j] * 9 + k * 3
-					f[j * 3 + k] = Vector3(_coll[o], _coll[o + 1], _coll[o + 2]) / Pod.UNIT
-			tm = TriangleMesh.new()
-			tm.create_from_faces(f)
-		_mesh_shape[m] = tm
+		_build_mesh_shape(m)
 	var shape: TriangleMesh = _mesh_shape[m]
 	if shape == null:
 		return {}

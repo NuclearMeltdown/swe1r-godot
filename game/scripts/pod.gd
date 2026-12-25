@@ -329,7 +329,6 @@ func _physics_process(delta: float) -> void:
 	boost_charge = 1.0 if boost_state == 2 or boosting else (boost_timer if boost_state == 1 else 0.0)
 	_model.animate(self, dt)
 
-	grounded = ground_dist < 15.0
 	# A push out of a wall can move the pod sideways in one frame and fake a speed spike; the
 	# drop back from it is no crash, so the drop counts from the lower of the last two frames.
 	# Exclude artificial RAY_SKIN standoff pushbacks and single-tick 3D/2D speed metric switches.
@@ -1313,7 +1312,7 @@ func _find_respawn_spot() -> void:
 
 
 func _pod_near(p: Vector3, r: float) -> bool:
-	for other in get_tree().get_nodes_in_group("pods"):
+	for other in PodController.Racer.get_pods_cached(get_tree()):
 		if other != self and (other as Node3D).global_position.distance_to(p * UNIT) < r * UNIT:
 			return true
 	return false
@@ -1534,7 +1533,7 @@ func _pod_collision(old: Vector3, pos: Vector3, dt: float) -> Vector3:
 		return pos
 	var b: Pod = null
 	var best := 2500.0
-	for o in get_tree().get_nodes_in_group("pods"):
+	for o in PodController.Racer.get_pods_cached(get_tree()):
 		if o == self:
 			continue
 		var d: float = (o.global_position / UNIT - pos).length_squared()

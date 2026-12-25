@@ -27,7 +27,7 @@ const GITHUB_RELEASES_WEB := "https://github.com/NuclearMeltdown/swe1r-godot/rel
 
 var _root := ""
 var _python := ""
-var _version := "0.2.3"
+var _version := "0.2.4"
 var _deck := false
 var _last_launch_ms := -10000
 var _lang := "en"
@@ -617,7 +617,7 @@ func _read_version() -> String:
 		var v := FileAccess.get_file_as_string(vp).strip_edges().trim_prefix("v").trim_prefix("V")
 		if not v.is_empty():
 			return v
-	return "0.2.3"
+	return "0.2.4"
 
 
 func _consume_last_update_report() -> void:

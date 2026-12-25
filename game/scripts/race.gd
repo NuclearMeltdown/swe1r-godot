@@ -367,6 +367,15 @@ func _ready() -> void:
 	hud.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	pause_menu.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	reset_physics_interpolation()
+	await Loading.step(0.97)
+	PodModel.prewarm_shaders()
+	track.prewarm_mesh_shapes()
+	track.set_physics_process(false)
+	track.process_mode = Node.PROCESS_MODE_ALWAYS
+	await get_tree().physics_frame
+	PodController.Racer.prewarm_track(track)
+	track.process_mode = Node.PROCESS_MODE_INHERIT
+	track.set_physics_process(true)
 	process_mode = Node.PROCESS_MODE_INHERIT
 	Loading.finish()
 	# swrRace init: the music stops, the track loop is queued and the planet sting follows 0.1 s on.

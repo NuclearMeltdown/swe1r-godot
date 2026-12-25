@@ -169,9 +169,9 @@ class Autopilot extends PodController:
 			var v_w := maxf(pod.speed_value * Pod.UNIT, 10.0)
 			var err_v := clampf(err - slip, -1.2, 1.2)
 			var kv := 2.0 * v_w / maxf(dist, 12.0)
-			var om_max := c_vel * 0.80
+			var om_max := c_vel * 0.86
 			var omega_v := clampf(kv * sin(err_v), -om_max, om_max)
-			var slip_des := asin(clampf(-omega_v / c_vel, -0.80, 0.80))
+			var slip_des := asin(clampf(-omega_v / c_vel, -0.86, 0.86))
 			var rn_rad := omega_v + 3.0 * clampf(slip - slip_des, -0.6, 0.6) - deg_to_rad(cur_rate_right) * 0.18
 			var rn_deg := clampf(rad_to_deg(rn_rad), -pod.stats.max_turn_rate, pod.stats.max_turn_rate)
 			var f_low := clampf(rn_deg / maxf(pod.stats.max_turn_rate * 0.8, 1.0), -1.56, 1.56)
@@ -221,14 +221,75 @@ class Racer extends Autopilot:
 	static var _sample_segments: Dictionary = {}
 	static var _fork_track: WeakRef
 	static var _fork_info: Dictionary = {}
+	static var _fork_surface_scanned := false
 	static var _gap_track: WeakRef
 	static var _gap_cache: Dictionary = {}
 	const PROF_STEP := 32.0              # static corridor scan spacing along each spline segment, units
 	static var _profile_track: WeakRef
 	static var _profile_mirrored := false
-	static var _seg_profiles: Dictionary = {}   # Vector3i(n0, n1, mask) -> [dists, left_c, right_c, cliff, gap]
+	static var _seg_profiles: Dictionary = {}   # Vector3i(n0, n1, mask) -> [dists, left_c, right_c, cliff, gap, grip, trac]
+	static var _seg_8u: Dictionary = {}         # Vector2i(n0, n1) -> [pts_8, sd_8, seg_len]
+	static var _seg_prof_8u: Dictionary = {}    # Vector3i(n0, n1, mask) -> [l8, r8, cl8, g8, gr8, tr8, has_gap]
+	const CURV_STRIDE := 1
+	static var _pods_cache_frame := -1
+	static var _pods_cache: Array = []
 	static var _ray_q := PhysicsRayQueryParameters3D.new()
 	static var _stagger := 0
+
+	static func get_pods_cached(tree: SceneTree) -> Array:
+		var pf := Engine.get_physics_frames()
+		if pf != _pods_cache_frame:
+			_pods_cache_frame = pf
+			_pods_cache = tree.get_nodes_in_group("pods")
+		return _pods_cache
+
+	static func prewarm_track(track: Track) -> void:
+		if track == null or not track.original or track.node_count <= 0 \
+				or not track.is_inside_tree() or track.get_world_3d() == null:
+			return
+		var space := track.get_world_3d().direct_space_state
+		var all_mask := track.collision_mask_for(-1)
+		var space_live := false
+		_ray_q.collision_mask = all_mask
+		for pi in mini(track.node_count, 5):
+			var pp := track.node_pos[pi]
+			_ray_q.from = (pp + Vector3.UP * 12.0) * Pod.UNIT
+			_ray_q.to = (pp - Vector3.UP * 220.0) * Pod.UNIT
+			if not space.intersect_ray(_ray_q).is_empty():
+				space_live = true
+				break
+		if not space_live:
+			return
+		_ensure_forks(track, space, all_mask)
+		var base_toggles := 0xFFFFFF00
+		var masks: Array[int] = [track.collision_mask_for(base_toggles)]
+		if track._group_zones.size() > 1:
+			var queue: Array[int] = [base_toggles]
+			var seen_t := {base_toggles: true}
+			var q_idx := 0
+			var z_on := track.mesh_zone_on
+			var z_off := track.mesh_zone_off
+			while q_idx < queue.size() and masks.size() < 16 and seen_t.size() < 128:
+				var cur_t := queue[q_idx]
+				q_idx += 1
+				for m_i in z_on.size():
+					if z_on[m_i] == 0 and z_off[m_i] == 0:
+						continue
+					var t_m := (int(z_on[m_i]) | (cur_t & ~int(z_off[m_i]))) & 0xFFFFFF00
+					if not seen_t.has(t_m):
+						seen_t[t_m] = true
+						queue.append(t_m)
+						var cm := track.collision_mask_for(t_m)
+						if not masks.has(cm):
+							masks.append(cm)
+							if masks.size() >= 16:
+								break
+		for n in track.node_count:
+			var nc := track.next_count(n)
+			for bi in nc:
+				var nxt := track.next_of(n, bi)
+				for m in masks:
+					_segment_profile_8u(n, nxt, track, space, m)
 	const DEFAULT_GRIP := 2.0
 	static var grip := DEFAULT_GRIP      # corner speed over the turn-rate estimate (pods slide and cut)
 	static var avoid := true             # test switch: rays and lateral offsets
@@ -424,14 +485,20 @@ class Racer extends Autopilot:
 	var _prof_gap_len := 0.0             # length of that drop section along the line (short = jump, long = bridge/tube)
 	var _prof_gap_drop := 0.0            # vertical drop (units) across that gap section
 	var _plan_age := 0
+	var _plan_start_err := 0.0
+	var _sus_run := PackedInt32Array()
 	var _curv_dist := PackedFloat32Array()
 	var _curv_lim := PackedFloat32Array()
+	var _kap := PackedFloat32Array()
+	var _kap_wide := PackedFloat32Array()
+	var _ang_arr := PackedFloat32Array()
+	var _grip_arr := PackedFloat32Array()
+	var _gap_near := PackedByteArray()
 	var _cand_order := PackedFloat32Array()
 	var _ck_floor: Array[bool] = []
 	var _plan_brake := false
 	var _plan_brake_hold := 0
 	var _plan_lift := false
-	var _plan_corner_soon := false
 	var _plan_corner_before_gap := false
 	var _plan_can_fire_ok := false
 	var _plan_keep_boost_ok := false
@@ -649,8 +716,8 @@ class Racer extends Autopilot:
 		var replan := pod.cursor != null and _own != null and (_plan_pts.is_empty() or _frame % replan_int == 0)
 		if replan:
 			var horizon := clampf(maxf(v * 4.2, _brake_dist_to(pod, 200.0) * 2.2), 300.0, 4800.0)
-			_plan_pts = _sample(pod, horizon)
-			_fill_plan_profile(pod)
+			_sample_and_profile(pod, horizon)
+			_climb = INF if (pod.zon or pod.zoff) else _find_climb(_plan_pts)
 			_plan_age = 0
 		else:
 			_plan_age += 1
@@ -671,14 +738,13 @@ class Racer extends Autopilot:
 		else:
 			_zg_yield = false
 			_zg_brake = false
-			if avoid and _plan_pts.size() > 4 and _frame % lat_interval == 0:
+			if avoid and _plan_pts.size() > 4 and _frame % lat_interval == (1 if lat_interval > 1 else 0):
 				_choose_lateral(pod, _plan_pts, worst, burning, float(lat_interval) / Pod.FRAME_RATE)
-			if _plan_pts.size() > 4 and _frame % gap_interval == 1:
+			if _plan_pts.size() > 4 and _frame % gap_interval == (2 if gap_interval > 2 else 1):
 				_gap = _find_gap(pod, _plan_pts, maxf(v * 3.8, 1100.0))
-				_climb = _find_climb(_plan_pts)
 		if pod.airborne and pod.ground_dist > 200.0:
 			lateral = 0.0
-		var pts_off := float(_plan_age) * v / (Pod.FRAME_RATE * STEP)
+		var pts_off := maxf(_plan_start_err + float(_plan_age) * v / (Pod.FRAME_RATE * STEP), 0.0)
 		var i := _steer_read(pod, _plan_pts, pts_off)
 		var steer_base := absf(i.steer)
 		if pod.cursor == null or _own == null:
@@ -713,7 +779,8 @@ class Racer extends Autopilot:
 			# The pod's surface tag eases at 0.5/s, so planning must use the surface the pod is
 			# heading onto (skid patches ahead), not only the still-high transient grip.
 			var traction_base := lerpf(0.76, 1.06, clampf(pod.stats.traction, 0.2, 1.0))
-			var speed_scale := sqrt(clampf(520.0 / maxf(pod.stats.max_speed, 520.0), 0.62, 1.0))
+			var raw_speed_scale := sqrt(clampf(520.0 / maxf(pod.stats.max_speed, 520.0), 0.62, 1.0))
+			var speed_scale := lerpf(raw_speed_scale, 1.0, clampf((pod.stats.traction - 0.55) / 0.45, 0.0, 0.65))
 			var mode_scale := lerpf(0.56, 0.50, caution) if pod.no_respawn else 1.00
 			var dmg_scale := lerpf(1.0, 0.70, worst)
 			if burning:
@@ -722,95 +789,183 @@ class Racer extends Autopilot:
 				dmg_scale *= 0.82
 			var omega_mul := speed_scale * mode_scale * dmg_scale * (0.65 if high_wall else 1.0)
 			var over_scale := 0.6 if (not pod.airborne and over_line_y < -30.0) else 1.0
-			var omega := omega_base * traction_base * sqrt(clampf(pod.surface_grip_factor, 0.25, 1.0)) * omega_mul * over_scale
+			var omega := omega_base * traction_base * omega_mul * over_scale
 			# Low-grip surfaces (skid/ice): the velocity direction lags the nose by the traction filter.
-			# Above ~0.27 combined grip the nose yaw rate stays the limit; below, the flight path
-			# itself cannot bend faster than the filter allows and needs anticipation margin.
+			# Scale the allowed velocity-vector bend share by tier/mode while keeping Hardcore conservative.
+			var low_cap := float(TUNE.low_grip_cap) if pod.no_respawn else (0.88 if tier == "master" else (0.78 if tier == "fast" else (0.64 if tier == "average" else 0.54)))
 			var gf_now := clampf(pod.stats.traction * pod.surface_grip_factor, 0.01, 1.0)
-			omega = minf(omega, (1.0 - (1.0 - gf_now * gf_now) * 0.996666) * Pod.FRAME_RATE * float(TUNE.low_grip_cap))
+			omega = minf(omega, (1.0 - (1.0 - gf_now * gf_now) * 0.996666) * Pod.FRAME_RATE * low_cap)
 			# Corner limits along the line ahead, combining smooth racing-line curvature and tight
 			# local kinks so sharp corners never get averaged away by a wide sampling window.
 			var w := clampi(int(v * 0.16 / STEP), 2, 9)
 			var w_tight := mini(w, 3)
-			var n_curv := maxi(pts.size() - 2 * w, 0)
+			var pts_sz := _plan_pts.size()
+			var n_curv := maxi((pts_sz - 2 * w + CURV_STRIDE - 1) / CURV_STRIDE, 0)
 			_curv_dist.resize(n_curv)
 			_curv_lim.resize(n_curv)
-			var dist := _curv_dist
-			var lim := _curv_lim
-			var kap := PackedFloat32Array()
-			kap.resize(n_curv)
+			_kap.resize(n_curv)
+			_kap_wide.resize(n_curv)
+			_ang_arr.resize(n_curv)
+			_grip_arr.resize(n_curv)
+			var omega_k_base := omega_base * traction_base * omega_mul * over_scale
+			var low_cap_t := float(TUNE.low_grip_cap)
+			var traction_stat := pod.stats.traction
+			var surf_grip := pod.surface_grip_factor
+			var p_grip_sz := _plan_grip.size()
+			var inv_span_w := 1.0 / (STEP * w)
+			var inv_span_wt := 1.0 / (STEP * w_tight)
 			for j_c in n_curv:
-				var k := j_c + w
-				var a := pts[k] - pts[k - w]
-				var b := pts[k + w] - pts[k]
-				var ang := Vector2(a.x, a.z).angle_to(Vector2(b.x, b.z))
-				var kappa := absf(ang) / (STEP * w)
+				var k := j_c * CURV_STRIDE + w
+				var pk := _plan_pts[k]
+				var pkm := _plan_pts[k - w]
+				var pkp := _plan_pts[k + w]
+				var ax := pk.x - pkm.x
+				var az := pk.z - pkm.z
+				var bx := pkp.x - pk.x
+				var bz := pkp.z - pk.z
+				var ang := atan2(ax * bz - az * bx, ax * bx + az * bz)
+				_ang_arr[j_c] = ang
+				var kappa_wide := absf(ang) * inv_span_w
+				var kappa := kappa_wide
 				if w_tight < w:
-					var at := pts[k] - pts[k - w_tight]
-					var bt := pts[k + w_tight] - pts[k]
-					var ang_t := Vector2(at.x, at.z).angle_to(Vector2(bt.x, bt.z))
-					var kappa_t := absf(ang_t) / (STEP * w_tight)
-					kappa = maxf(kappa, kappa_t * 0.86)
-				kap[j_c] = kappa
-				dist[j_c] = STEP * k
+					var pktm := _plan_pts[k - w_tight]
+					var pktp := _plan_pts[k + w_tight]
+					var atx := pk.x - pktm.x
+					var atz := pk.z - pktm.z
+					var btx := pktp.x - pk.x
+					var btz := pktp.z - pk.z
+					var ang_t := atan2(atx * btz - atz * btx, atx * btx + atz * btz)
+					var kappa_t := absf(ang_t) * inv_span_wt
+					kappa = maxf(kappa_wide, kappa_t * 0.86)
+				_kap[j_c] = kappa
+				_kap_wide[j_c] = kappa_wide
+				_curv_dist[j_c] = STEP * k
+				var grip_k := surf_grip
+				if k < p_grip_sz:
+					var pg_k := _plan_grip[k]
+					if pg_k < grip_k:
+						grip_k = pg_k
+				_grip_arr[j_c] = grip_k
 				if kappa > 0.00001:
-					var grip_k := pod.surface_grip_factor
-					if k < _plan_grip.size():
-						grip_k = minf(grip_k, _plan_grip[k])
-					var omega_k := omega_base * traction_base * sqrt(clampf(grip_k, 0.25, 1.0)) * omega_mul * over_scale
-					var gf_k := clampf(pod.stats.traction * grip_k, 0.01, 1.0)
-					omega_k = minf(omega_k, (1.0 - (1.0 - gf_k * gf_k) * 0.996666) * Pod.FRAME_RATE * float(TUNE.low_grip_cap))
-					lim[j_c] = omega_k / kappa
+					var lim_k := omega_k_base / kappa
+					var gf_k := clampf(traction_stat * grip_k, 0.01, 1.0)
+					var c_vel_k := (1.0 - (1.0 - gf_k * gf_k) * 0.996666) * Pod.FRAME_RATE
+					if grip_k < 0.50 or gf_k < 0.35:
+						# Velocity-vector inertia filters out 24-u local kinks on low-grip ice/skid.
+						lim_k = minf(lim_k, (c_vel_k * low_cap) / maxf(kappa_wide, 0.00001))
+					else:
+						lim_k = minf(lim_k, (c_vel_k * low_cap_t) / maxf(kappa, 0.00001))
+					_curv_lim[j_c] = lim_k
 				else:
-					lim[j_c] = 1e9
-			# A long hairpin is a physical yaw limit, not a skill bonus: a faster pilot may
-			# enter a normal corner harder, but cannot bend a sustained arc beyond the pod.
-			var sus_w := maxi(int(TUNE.sustained_win), 1)
+					_curv_lim[j_c] = 1e9
+			# Apply corridor-width scaling and chord-sagitta racing-line expansion BEFORE the physical
+			# sustained-bend cap so smooth narrow tunnels are never penalized twice.
+			var half_chord := STEP * float(w)
+			var p_left_sz := _plan_left.size()
+			var p_gap_sz := _plan_gap.size()
+			_gap_near.resize(p_gap_sz)
+			var gap_rem := 0
+			for kg in range(p_gap_sz - 1, -1, -1):
+				if _plan_gap[kg] > 0.5:
+					gap_rem = 50 # ~400 u approach before any gap/jump on low-grip ice: stay squared up
+				elif gap_rem > 0:
+					gap_rem -= 1
+				_gap_near[kg] = 1 if gap_rem > 0 else 0
+			var w_base := float(TUNE.width_base)
+			var max_wm := 1.00 if pod.no_respawn else float(TUNE.width_hi)
+			var min_wm := minf(w_base, 0.68)
+			var cut_share := 0.0 if tier == "slow" else (0.15 if tier == "average" else (0.42 if tier == "fast" else 0.64))
+			var edge_yaw := deg_to_rad(pod.stats.max_turn_rate) * margin * float(TUNE.cliff_grip)
+			var no_fg := _fg_dist == INF
+			for j_c in n_curv:
+				var k2 := j_c * CURV_STRIDE + w
+				if _curv_lim[j_c] >= 1e8 or k2 >= p_left_sz:
+					continue
+				var pl_k := _plan_left[k2]
+				var pr_k := _plan_right[k2]
+				var min_side := minf(pl_k, pr_k)
+				var eff_min_side := min_side
+				if no_fg:
+					var min_side_exit := min_side
+					var ke := k2 + 4
+					if ke < p_left_sz and (ke >= p_gap_sz or _plan_gap[ke] <= 0.5):
+						min_side_exit = minf(min_side_exit, minf(_plan_left[ke], _plan_right[ke]))
+					ke = k2 + 8
+					if ke < p_left_sz and (ke >= p_gap_sz or _plan_gap[ke] <= 0.5):
+						min_side_exit = minf(min_side_exit, minf(_plan_left[ke], _plan_right[ke]))
+					ke = k2 + 12
+					if ke < p_left_sz and (ke >= p_gap_sz or _plan_gap[ke] <= 0.5):
+						min_side_exit = minf(min_side_exit, minf(_plan_left[ke], _plan_right[ke]))
+					ke = k2 + 16
+					if ke < p_left_sz and (ke >= p_gap_sz or _plan_gap[ke] <= 0.5):
+						min_side_exit = minf(min_side_exit, minf(_plan_left[ke], _plan_right[ke]))
+					if min_side_exit < 20.0:
+						eff_min_side = minf(min_side, min_side_exit)
+				var corr_w := clampf(pl_k + pr_k, 14.0, 116.0)
+				var width_mult := clampf(lerpf(w_base, max_wm, (corr_w - 18.0) / 76.0), min_wm, max_wm)
+				width_mult *= clampf(lerpf(0.66, 1.0, (eff_min_side - 6.0) / 26.0), 0.66, 1.0)
+				var kap_j := _kap[j_c]
+				if kap_j > 0.011:
+					width_mult *= 0.92
+				var cl_bits := int(roundf(_plan_cliff[k2]))
+				var ang_j := _ang_arr[j_c]
+				var outside_cliff := (ang_j < -0.005 and (cl_bits & 2) != 0) or (ang_j > 0.005 and (cl_bits & 1) != 0)
+				var side_out := pr_k if ang_j < 0.0 else pl_k
+				var cliff_risk := cl_bits != 0 and (pod.no_respawn or min_side < 26.0 or (outside_cliff and side_out < 52.0))
+				if cliff_risk:
+					# On a cliff/bank edge (or outside open drop) a wide slide ends off the road:
+					# keep the corner within real yaw authority instead of slide-optimistic grip.
+					_curv_lim[j_c] = minf(_curv_lim[j_c], edge_yaw / kap_j)
+					width_mult *= (0.86 if pod.no_respawn else (0.88 if outside_cliff else 0.91))
+				elif not pod.no_respawn and cut_share > 0.0:
+					# Wide corridor racing-line expansion (cliff-free or safe walled/inside-cliff corridors).
+					# Suppress on low-grip ice within ~400 u before a gap/drop so pods align straight before takeoff.
+					var is_ice := _grip_arr[j_c] < 0.50
+					var ice_gap_block := is_ice and k2 < p_gap_sz and _gap_near[k2] != 0
+					if not ice_gap_block:
+						var usable_w := clampf(eff_min_side - 12.0, 0.0, 34.0)
+						if usable_w > 0.0:
+							var k_use := _kap_wide[j_c] if is_ice else kap_j
+							var s0 := 0.5 * k_use * half_chord * half_chord
+							if s0 > 0.25:
+								var min_r: float
+								if is_ice and cl_bits == 0 and min_side > 20.0:
+									min_r = lerpf(0.38, 0.56, clampf((_kap_wide[j_c] - 0.0045) / 0.0045, 0.0, 1.0))
+								else:
+									min_r = lerpf(0.66, 0.90, clampf((kap_j - 0.0075) / 0.0055, 0.0, 1.0))
+								var r_sag := clampf(1.0 - (usable_w * cut_share) / s0, min_r, 1.0)
+								width_mult /= r_sag
+				_curv_lim[j_c] *= width_mult
+			# A long hairpin is a physical yaw limit, not a skill bonus: apply it once after
+			# corridor scaling (mild 0.90 margin only for tight walls or cliff edges).
+			var sus_w := maxi(int(TUNE.sustained_win) / CURV_STRIDE, 1)
 			var sus_k := float(TUNE.sustained_kappa)
 			var phys_yaw := deg_to_rad(pod.stats.max_turn_rate) * _style_sus * _style_yaw * float(TUNE.sustained_grip) * (0.88 if pod.no_respawn else 1.0)
+			_sus_run.resize(n_curv)
+			var s_run := 0
+			for j_r in n_curv:
+				s_run = (s_run + 1) if _kap[j_r] > sus_k else 0
+				_sus_run[j_r] = s_run
 			for j_c in n_curv:
-				if kap[j_c] <= sus_k:
+				var j_lo := maxi(j_c - sus_w, 0)
+				var j_hi := mini(j_c + sus_w, n_curv - 1)
+				if _sus_run[j_hi] < (j_hi - j_lo + 1):
 					continue
 				var k_min := 1e9
-				for jj in range(maxi(j_c - sus_w, 0), mini(j_c + sus_w, n_curv - 1) + 1):
-					k_min = minf(k_min, kap[jj])
-				if k_min > sus_k:
-					lim[j_c] = minf(lim[j_c], phys_yaw / k_min)
-			for j_c in n_curv:
-				var k2 := j_c + w
-				if lim[j_c] >= 1e8 or k2 >= _plan_left.size():
-					continue
-				var min_side := minf(_plan_left[k2], _plan_right[k2])
-				var corr_w := clampf(_plan_left[k2] + _plan_right[k2], 14.0, 116.0)
-				var w_base := float(TUNE.width_base)
-				var max_wm := 1.00 if pod.no_respawn else float(TUNE.width_hi)
-				var width_mult := clampf(lerpf(w_base, max_wm, (corr_w - 18.0) / 76.0), minf(w_base, 0.68), max_wm)
-				width_mult *= clampf(lerpf(0.66, 1.0, (min_side - 6.0) / 26.0), 0.66, 1.0)
-				if kap[j_c] > 0.011:
-					width_mult *= 0.92
-				if _plan_cliff[k2] > 0.5 and (pod.no_respawn or min_side < 26.0):
-					# On a cliff/bank edge a wide slide ends off the road: keep the corner
-					# within real yaw authority instead of the slide-optimistic grip.
-					var edge_yaw := deg_to_rad(pod.stats.max_turn_rate) * margin * float(TUNE.cliff_grip)
-					lim[j_c] = minf(lim[j_c], edge_yaw / kap[j_c])
-					width_mult *= (0.86 if pod.no_respawn else 0.91)
-				elif not pod.no_respawn:
-					# Inscribed racing-line geometry: on wide, cliff-free corridors a racer cuts
-					# outside -> apex -> outside, expanding effective turning radius by usable half-width.
-					var usable_w := clampf(min_side - 12.0, 0.0, 34.0)
-					if usable_w > 0.0:
-						var line_use := 0.0 if tier == "slow" else (0.20 if tier == "average" else (0.70 if tier == "fast" else 1.05))
-						width_mult *= clampf(1.0 + kap[j_c] * usable_w * line_use, 1.0, 1.55)
-				lim[j_c] *= width_mult
+				for jj in range(j_lo, j_hi + 1):
+					k_min = minf(k_min, _kap[jj])
+				var k2_s := j_c * CURV_STRIDE + w
+				var tight_edge := k2_s < p_left_sz and (minf(_plan_left[k2_s], _plan_right[k2_s]) < 12.0 or _plan_cliff[k2_s] > 0.5)
+				_curv_lim[j_c] = minf(_curv_lim[j_c], (phys_yaw * (0.90 if tight_edge else 1.0)) / k_min)
 			# Evaluate real curvature corners before a chasm BEFORE applying lateral dodge limits,
 			# so aligning onto the ramp centerline never cancels the gap run-up or boost.
 			_plan_corner_before_gap = false
 			if eff_gap < INF and eff_gap > 40.0:
 				var cbg_lim := minf(v * 0.92, 410.0) if big_gap else minf(v * 0.92, 360.0)
 				for k_g in n_curv:
-					if dist[k_g] >= eff_gap - 90.0:
+					if _curv_dist[k_g] >= eff_gap - 90.0:
 						break
-					if lim[k_g] < cbg_lim:
+					if _curv_lim[k_g] < cbg_lim:
 						_plan_corner_before_gap = true
 						break
 			# Stepping sideways round an obstacle is a bend the line does not show (skip during launch/start boost/chasm run-up).
@@ -818,9 +973,9 @@ class Racer extends Autopilot:
 					and not (big_gap and eff_gap < maxf(v * 3.0, 900.0)):
 				var dodge_lim := maxf(omega / _dodge[1], float(TUNE.hazard_speed))
 				for k in n_curv:
-					if dist[k] > _dodge[0]:
+					if _curv_dist[k] > _dodge[0]:
 						break
-					lim[k] = minf(lim[k], dodge_lim)
+					_curv_lim[k] = minf(_curv_lim[k], dodge_lim)
 			# Past a face on the line under the speed at which a hit blows an engine (325). The ray
 			# distance is straight-line, so it is matched against the points' own distance.
 			# A ramp lip right in front of a gap triggers _hazard on the upward take-off face; ignore it so gaps stay flat out.
@@ -829,17 +984,17 @@ class Racer extends Autopilot:
 			var eff_hazard := minf(eff_track_haz, _fg_hazard)
 			if eff_hazard < INF:
 				for k in n_curv:
-					var real := pts[k + w].distance_to(pts[0])
+					var real := _plan_pts[k * CURV_STRIDE + w].distance_to(_plan_pts[0])
 					if real > eff_hazard + 150.0:
 						break
 					if real > eff_hazard - 30.0:
-						lim[k] = minf(lim[k], float(TUNE.hazard_speed))
+						_curv_lim[k] = minf(_curv_lim[k], float(TUNE.hazard_speed))
 			_limit = 1e9
 			for k in n_curv:
-				if lim[k] < _limit:
-					_limit = lim[k]
+				if _curv_lim[k] < _limit:
+					_limit = _curv_lim[k]
 			var bv := pod.boost_value
-			var brake_want := _violates(pod, dist, lim, reaction * 0.5 * float(TUNE.brake_wait), bv)
+			var brake_want := _violates(pod, _curv_dist, _curv_lim, reaction * 0.5 * float(TUNE.brake_wait), bv)
 			# Only latch a fresh request on the ground: a gap-jump profile can flag a limit while the
 			# pod is flying over the pit, and holding that brake through the landing kills the run-up
 			# for the next jump. Two replans are enough to stop brake flicker.
@@ -849,13 +1004,12 @@ class Racer extends Autopilot:
 			if _plan_brake_hold > 0:
 				_plan_brake_hold -= 1
 			var lift_wait := reaction * float(TUNE.lift_scale)
-			_plan_lift = _plan_brake or _violates(pod, dist, lim, lift_wait, bv)
-			_plan_corner_soon = _plan_lift or _violates(pod, dist, lim, lift_wait + 0.35, bv)
+			_plan_lift = _plan_brake or _violates(pod, _curv_dist, _curv_lim, lift_wait, bv)
 			var burst_t := _style_burst_nr if pod.no_respawn else _style_burst
-			_plan_can_fire_ok = not _plan_lift and pod.boost_charge >= 0.35 \
-					and not _violates(pod, dist, lim, burst_t, bv, true)
+			_plan_can_fire_ok = not _plan_lift and not pod.boosting and pod.boost_charge >= 0.75 \
+					and not _violates(pod, _curv_dist, _curv_lim, burst_t, bv, true)
 			_plan_keep_boost_ok = not _plan_brake \
-					and (not pod.boosting or not _violates(pod, dist, lim, reaction * 0.55, bv, true))
+					and (not pod.boosting or not _violates(pod, _curv_dist, _curv_lim, reaction * 0.55, bv, true))
 		var brake_now := _plan_brake
 		var lift := _plan_lift
 		# A real gap is jumped flat out right before takeoff or while already airborne.
@@ -871,10 +1025,23 @@ class Racer extends Autopilot:
 		var gap_reach := maxf(v * 3.8, 1100.0) if big_gap else maxf(v * 2.6, 520.0)
 		var gap_approach := eff_gap < gap_reach and eff_gap > 0.0 and not _plan_corner_before_gap and not drop_gap
 		var leap := (gap_approach and (big_gap or eff_gap < maxf(v * 1.8, 420.0))) or _climb < v * 3.0
-		var near_drop := (pod.airborne and (pod.ground_dist > 55.0 or (over_line_y < -12.0 and pod.ground_dist > 30.0) or pod.no_respawn)) or eff_gap < maxf(v * 0.55, 160.0)
-		var leap_boost_ok := leap and not pod.airborne and not burning and not pod.on_lava and not high_wall \
+		var near_drop := (pod.airborne and (pod.ground_dist > 22.0 or (over_line_y < -12.0 and pod.ground_dist > 16.0) or pod.no_respawn)) or eff_gap < maxf(v * 0.55, 160.0)
+		var lava_ok := not pod.on_lava or (not burning and pod.heat > maxf(eff_boost_heat + 12.0, 20.0))
+		var lava_fire_ok := not pod.on_lava or pod.heat > 26.0
+		var lava_keep_ok := not pod.on_lava or pod.heat > maxf(eff_boost_heat, 14.0)
+		var offroad_dist := INF
+		if not _plan_trac.is_empty():
+			var max_k_off := mini(int(maxf(v * 1.35, 650.0) / STEP), _plan_trac.size() - 1)
+			for k_off in range(0, max_k_off + 1):
+				if _plan_trac[k_off] > 0.50 and _plan_trac[k_off] < 0.90:
+					offroad_dist = float(k_off) * STEP
+					break
+		var offroad_opt := not pod.no_respawn and (tier == "master" or tier == "fast" or pod.pacer)
+		var offroad_soon := offroad_opt and (offroad_dist < maxf(v * 1.25, 600.0) or (pod.surface_speed_factor < 0.96 and not pod.on_swamp and (_plan_trac.is_empty() or _plan_trac[0] > 0.50)))
+		var offroad_boost_win := offroad_opt and (offroad_dist < maxf(v * 0.48, 240.0) or (pod.surface_speed_factor < 0.96 and not pod.on_swamp))
+		var leap_boost_ok := leap and not pod.airborne and not burning and lava_ok and not high_wall \
 				and not _boxed_brake and pod.heat > 12.0 and steer_base < (0.60 if big_gap else 0.38)
-		var leap_fire := leap_boost_ok and ((big_gap and eff_gap < maxf(v * 2.5, 780.0)) \
+		var leap_fire := leap_boost_ok and lava_fire_ok and ((big_gap and eff_gap < maxf(v * 2.5, 780.0)) \
 				or (not big_gap and eff_gap < maxf(v * 1.5, 380.0) and steer_base < 0.38) \
 				or _climb < v * 2.2)
 		if ((big_gap and not drop_gap and eff_gap < maxf(v * 2.8, 880.0)) or leap_fire) and not _plan_corner_before_gap:
@@ -900,34 +1067,43 @@ class Racer extends Autopilot:
 				else maxf(v * 1.15, _brake_dist_to(pod, float(TUNE.hazard_speed)) * 1.25)
 		var safe_haz_lim := haz_clear_d if pro_boost else maxf(haz_clear_d, v * v / 900.0)
 		var safe_trf_lim := maxf(v * 0.22, 95.0) if pro_boost else (maxf(v * 0.85, 220.0) if pod.no_respawn else maxf(v * 0.35, 110.0))
-		var safe_boost := not want_repair and not burning and not pod.on_lava and not high_wall and health_ok \
+		var safe_boost_base := not want_repair and not burning and not high_wall and health_ok \
 				and minf(eff_haz_now, _fg_hazard) > safe_haz_lim \
 				and _fg_dist > maxf(v * 2.4, 950.0) \
 				and not (drop_gap and eff_gap < maxf(v * 1.4, 420.0)) \
 				and _traffic_ahead > safe_trf_lim and not _boxed_in
-		var can_fire := safe_boost and not lift and not pod.boosting and pod.boost_charge >= 0.95 \
-				and (not pro_boost or steer_base < 0.88) \
-				and pod.heat > eff_boost_heat + eff_fire_pad and _plan_can_fire_ok
-		var keep_boost := pod.boosting and safe_boost and not brake_now \
+		var safe_boost := safe_boost_base and lava_ok
+		var ice_now := pod.surface_grip_factor <= 0.55
+		var ice_boost_ok := not ice_now or (not pod.no_respawn and steer_base < 0.50)
+		var ice_keep_ok := not ice_now or (not pod.no_respawn and steer_base < 0.62)
+		var fire_steer_ok := (steer_base < (0.58 if v > 450.0 else 0.76)) if pro_boost else true
+		var fire_pad_now := eff_fire_pad * 0.4 if offroad_boost_win else eff_fire_pad
+		var can_fire := safe_boost and lava_fire_ok and not lift and not pod.boosting and pod.boost_charge >= 0.95 \
+				and fire_steer_ok and ice_boost_ok \
+				and pod.heat > eff_boost_heat + fire_pad_now and _plan_can_fire_ok
+		var keep_boost := pod.boosting and safe_boost_base and lava_keep_ok and not brake_now \
 				and (not pod.no_respawn or steer_base < 0.38 or (big_gap and gap_approach)) \
 				and (not pro_boost or steer_base < 0.94 or v < 520.0 or (big_gap and gap_approach)) \
+				and ice_keep_ok \
 				and pod.heat > (minf(10.0, eff_boost_heat + 2.0) if leap else eff_boost_heat) \
 				and (_plan_keep_boost_ok or (big_gap and gap_approach))
 		var aero_steer_lim := (0.62 if big_gap else 0.44) if leap else (minf(_style_aero_lim, 0.36) if pod.no_respawn else (minf(_style_aero_lim, 0.54) if pod.magnet else _style_aero_lim))
 		if pro_boost and not leap and not pod.magnet and pod.boost_state >= 1:
-			aero_steer_lim = minf(aero_steer_lim + (0.06 if tier == "master" else 0.08), 0.80 if tier == "master" else 0.64)
+			aero_steer_lim = minf(aero_steer_lim + 0.08, 0.84 if tier == "master" else 0.64)
 		var aero_heat_ok := pod.start_boost or v < pod.stats.max_speed * 0.96 \
+				or (offroad_soon and pod.heat > eff_boost_heat + 4.0) \
 				or ((pod.heat + pod.stats.cool_rate * (1.0 - pod.boost_charge) > eff_boost_heat) if pro_boost else (pod.heat > eff_boost_heat))
-		var want_aero := (((not lift or (not pod.no_respawn and pod.boost_state >= 1)) and not brake_now and not want_repair and not burning and not pod.on_lava \
-				and not high_wall and not near_drop and pod.surface_grip_factor > 0.55 \
+		var grip_aero_ok := pod.surface_grip_factor > 0.55 or (pro_boost and not pod.no_respawn and not brake_now and not lift and steer_base < 0.68)
+		var want_aero := (((not lift or (not pod.no_respawn and pod.boost_state >= 1)) and not brake_now and not want_repair and not burning and lava_ok \
+				and not high_wall and not near_drop and grip_aero_ok \
 				and minf(eff_haz_now, _fg_hazard) >= haz_clear_d \
 				and steer_base < aero_steer_lim \
 				and aero_heat_ok) \
 			or (leap and not _plan_corner_before_gap and not brake_now and not want_repair and not burning \
-				and not pod.on_lava and not high_wall and not pod.airborne and steer_base < aero_steer_lim \
+				and lava_ok and not high_wall and not pod.airborne and steer_base < aero_steer_lim \
 				and (eff_gap > maxf(v * 0.25, 65.0) or (leap_fire and pod.boost_charge >= 1.0))))
 		var hold_ready := pro_boost and pod.boost_state == 2 and not brake_now and not want_repair and not burning \
-				and not pod.on_lava and not high_wall and not near_drop and steer_base < (0.52 if pod.magnet else (0.80 if tier == "master" else 0.64))
+				and lava_ok and not high_wall and not near_drop and steer_base < (0.52 if pod.magnet else (0.80 if tier == "master" else 0.64))
 		var heading_err := atan2(_last_local.x, -_last_local.z)
 		if pod.boosting:
 			# Already boosting does not require nose_down (pod.gd:668); releasing nose_down
@@ -953,7 +1129,7 @@ class Racer extends Autopilot:
 					i.pitch = 1.0 if steer_base < 0.18 else 0.0
 			elif hold_ready:
 				i.nose_down = true
-				i.pitch = 0.72
+				i.pitch = 0.74
 			else:
 				i.nose_down = false
 			i.boost = (i.nose_down or i.pitch >= 0.7) and pod.boost_charge >= 1.0 and (can_fire or leap_fire)
@@ -1060,7 +1236,7 @@ class Racer extends Autopilot:
 					i.steer = clampf(i.steer * 2.2, -1.0, 1.0)
 				var err_y := atan2(_last_local.y, maxf(-_last_local.z, 1.0))
 				i.pitch = clampf(-err_y * 1.6 + deg_to_rad(pod.pitch_rate) * 0.22, -1.0, 1.0)
-				var zg_safe := not _zg_brake and not _zg_yield and not pod.on_lava \
+				var zg_safe := not _zg_brake and not _zg_yield and (not pod.on_lava or pod.heat > 20.0) \
 						and pod.damage_left < 0.7 and pod.damage_right < 0.7 and not burning
 				var zg_heat_min := maxf(18.0, 45.0 - pod.stats.cool_rate * 2.5)
 				if pod.boosting:
@@ -1082,6 +1258,10 @@ class Racer extends Autopilot:
 			i.pitch = -1.0
 			i.nose_down = false
 			i.boost = false
+		elif pod.airborne and pod.ground_dist > 38.0 and pod.velocity_dir.y < -10.0:
+			i.pitch = -0.45
+			i.nose_down = false
+			i.boost = false
 		if pro_boost and not pod.zon and not pod.zoff and not _reflex_brake and _unwedge_t <= 0.0 and absf(i.steer) > 0.05:
 			var will_boost := (pod.boosting and i.throttle > 0.5 and i.brake <= 0.5) or (i.boost and pod.boost_state == 2)
 			var eff_pitch := i.pitch if i.pitch != 0.0 else (0.8 if i.nose_down else 0.0)
@@ -1090,14 +1270,19 @@ class Racer extends Autopilot:
 				i.steer = clampf(i.steer / sqrt(maxf(turn_eff, 0.25)), -1.0, 1.0)
 		return i
 
-	## Precomputes branch lengths, bends, and elevation for every spline fork on track (cached statically).
-	static func _ensure_forks(track: Track) -> void:
+	## Precomputes surface-speed-weighted branch lengths, bends, and elevation for every spline fork on track (cached statically).
+	static func _ensure_forks(track: Track, space: PhysicsDirectSpaceState3D = null, mask: int = 0) -> void:
 		if track == null or track.node_count <= 0:
 			return
-		if _fork_track != null and _fork_track.get_ref() == track:
+		if _fork_track != null and _fork_track.get_ref() == track and (_fork_surface_scanned or space == null):
 			return
-		_fork_track = weakref(track)
-		_fork_info.clear()
+		if _fork_track == null or _fork_track.get_ref() != track:
+			_fork_track = weakref(track)
+			_fork_info.clear()
+			_fork_surface_scanned = false
+		_fork_surface_scanned = space != null
+		var fork_raw := {}
+		var bad_edges := {}
 		for f in track.node_count:
 			if track.next_count(f) <= 1:
 				continue
@@ -1115,8 +1300,6 @@ class Racer extends Autopilot:
 			var y1: PackedFloat32Array = tr1[3]
 			var len0 := l0[-1]
 			var len1 := l1[-1]
-			var bend0 := b0[-1]
-			var bend1 := b1[-1]
 			var avg_y0 := y0[-1] / float(maxi(s0.size(), 1))
 			var avg_y1 := y1[-1] / float(maxi(s1.size(), 1))
 			var idx0 := -1
@@ -1127,18 +1310,19 @@ class Racer extends Autopilot:
 					idx0 = j0
 					idx1 = j1
 					len0 = l0[j0]
-					bend0 = b0[j0]
 					avg_y0 = y0[j0] / float(j0 + 1)
 					len1 = l1[j1]
-					bend1 = b1[j1]
 					avg_y1 = y1[j1] / float(j1 + 1)
 					break
-			# Branch 0 is always the original game's main safe road; branch 1 is an alternate/shortcut.
-			var short_b := 1 if len1 < len0 * 0.985 else 0
-			var safe_b := 0
-			var high := 1 if avg_y1 > avg_y0 + 35.0 else (0 if avg_y0 > avg_y1 + 35.0 else -1)
-			var long_len := maxf(len0, len1)
-			var gain := (long_len - minf(len0, len1)) / maxf(long_len, 1.0)
+			var ent_n0 := mini(3, (idx0 + 1) if idx0 >= 0 else s0.size())
+			var ent_n1 := mini(3, (idx1 + 1) if idx1 >= 0 else s1.size())
+			var ent_y0 := y0[ent_n0 - 1] / float(maxi(ent_n0, 1)) if ent_n0 > 0 else 0.0
+			var ent_y1 := y1[ent_n1 - 1] / float(maxi(ent_n1, 1)) if ent_n1 > 0 else 0.0
+			var eff0 := len0
+			var eff1 := len1
+			if space != null:
+				eff0 = _branch_effective_len(track, f, s0, idx0 if idx0 >= 0 else s0.size() - 1, space, mask)
+				eff1 = _branch_effective_len(track, f, s1, idx1 if idx1 >= 0 else s1.size() - 1, space, mask)
 			# A very short alternate branch that kinks across a hairpin in one node step is not
 			# drivable (e.g. the copied narrow chute on tracks 13/14); fall back to the main road.
 			var bad1 := false
@@ -1148,7 +1332,140 @@ class Racer extends Autopilot:
 					max_step_bend = maxf(max_step_bend, b1[jb] - b1[jb - 1])
 				if max_step_bend > 0.95:
 					bad1 = true
-			_fork_info[f] = {short = short_b, safe = safe_b, gain = gain, high = high, bad1 = bad1}
+					bad_edges[Vector2i(f, n_b)] = true
+			var high := 1 if (avg_y1 > avg_y0 + 35.0 or ent_y1 > ent_y0 + 40.0) else (0 if (avg_y0 > avg_y1 + 35.0 or ent_y0 > ent_y1 + 40.0) else -1)
+			fork_raw[f] = {eff0 = eff0, eff1 = eff1, high = high, bad1 = bad1, n_a = n_a, n_b = n_b}
+		# Pass 2: surface-weighted shortest paths across nested forks (excluding bad1 edges).
+		var edge_cost: Array = []
+		edge_cost.resize(track.node_count)
+		for u in track.node_count:
+			var nc := track.next_count(u)
+			var costs := PackedFloat32Array()
+			costs.resize(nc)
+			for bi in nc:
+				var v_n := track.next_of(u, bi)
+				costs[bi] = _edge_effective_len(track, u, v_n, space, mask)
+			edge_cost[u] = costs
+		for f: int in fork_raw:
+			var fr: Dictionary = fork_raw[f]
+			var eff0: float = fr.eff0
+			var eff1: float = fr.eff1
+			var bad1: bool = fr.bad1
+			if not bad1:
+				var n_a: int = fr.n_a
+				var n_b: int = fr.n_b
+				var c0 := (edge_cost[f] as PackedFloat32Array)[0]
+				var c1 := (edge_cost[f] as PackedFloat32Array)[1]
+				var d0 := _bounded_dijkstra(track, edge_cost, bad_edges, f, n_a, c0)
+				var d1 := _bounded_dijkstra(track, edge_cost, bad_edges, f, n_b, c1)
+				var imm_diff1 := eff0 - eff1
+				var imm_diff0 := eff1 - eff0
+				var best_save1 := imm_diff1
+				var best_u1 := -1
+				var best_save0 := imm_diff0
+				var best_u0 := -1
+				for u: int in d0:
+					if not d1.has(u):
+						continue
+					var du0: float = d0[u]
+					var du1: float = d1[u]
+					if du0 >= 22000.0 or du1 >= 22000.0:
+						continue
+					var save1 := du0 - du1
+					if save1 > imm_diff1 + 400.0 and du1 < du0 * 0.95 and save1 > best_save1:
+						best_save1 = save1
+						best_u1 = u
+					var save0 := du1 - du0
+					if save0 > imm_diff0 + 400.0 and du0 < du1 * 0.95 and save0 > best_save0:
+						best_save0 = save0
+						best_u0 = u
+				if best_u1 >= 0 and best_save1 >= best_save0:
+					eff0 = float(d0[best_u1])
+					eff1 = float(d1[best_u1])
+				elif best_u0 >= 0:
+					eff0 = float(d0[best_u0])
+					eff1 = float(d1[best_u0])
+			# Branch 0 is always the original game's main safe road; branch 1 is an alternate/shortcut.
+			var short_b := 1 if eff1 < eff0 * 0.985 else 0
+			var safe_b := 0
+			var long_len := maxf(eff0, eff1)
+			var gain := (long_len - minf(eff0, eff1)) / maxf(long_len, 1.0)
+			_fork_info[f] = {short = short_b, safe = safe_b, gain = gain, high = int(fr.high), bad1 = bad1}
+
+	static func _edge_effective_len(track: Track, prev: int, cur: int,
+			space: PhysicsDirectSpaceState3D, mask: int) -> float:
+		var p0 := track.node_pos[prev]
+		var p1 := track.node_pos[cur]
+		var seg_l := p0.distance_to(p1)
+		if space == null:
+			return seg_l
+		var spd_mul := 0.0
+		_ray_q.collision_mask = mask
+		for s: float in [0.25, 0.50, 0.75]:
+			var p := p0.lerp(p1, s)
+			_ray_q.from = (p + Vector3.UP * 14.0) * Pod.UNIT
+			_ray_q.to = (p - Vector3.UP * 180.0) * Pod.UNIT
+			var h := space.intersect_ray(_ray_q)
+			var fmul := 1.0
+			if not h.is_empty():
+				var mi := track.mesh_of(h)
+				if mi >= 0 and mi < track.mesh_reaction.size():
+					var r := int(track.mesh_reaction[mi])
+					if r & 0x10:
+						fmul = 0.25
+					elif r & 0x08:
+						fmul = 0.94
+					elif r & 0x04:
+						fmul = 1.25
+			spd_mul += fmul
+		return seg_l / (spd_mul / 3.0)
+
+	static func _bounded_dijkstra(track: Track, edge_cost: Array, bad_edges: Dictionary,
+			skip_node: int, start_node: int, start_cost: float) -> Dictionary:
+		var dist := {start_node: start_cost}
+		var open: Array[int] = [start_node]
+		var visited := {}
+		for _iter in 200:
+			if open.is_empty():
+				break
+			var best_i := 0
+			var best_u := open[0]
+			var best_d := float(dist[best_u])
+			for oi in range(1, open.size()):
+				var ou := open[oi]
+				var od := float(dist[ou])
+				if od < best_d:
+					best_d = od
+					best_u = ou
+					best_i = oi
+			open.remove_at(best_i)
+			if visited.has(best_u) or best_d > 24000.0:
+				continue
+			visited[best_u] = true
+			var nc := track.next_count(best_u)
+			var costs: PackedFloat32Array = edge_cost[best_u]
+			for bi in nc:
+				var nxt := track.next_of(best_u, bi)
+				if nxt == skip_node or bad_edges.has(Vector2i(best_u, nxt)):
+					continue
+				var nd := best_d + costs[bi]
+				if nd > 24000.0:
+					continue
+				if not dist.has(nxt) or nd < float(dist[nxt]):
+					dist[nxt] = nd
+					if not open.has(nxt):
+						open.append(nxt)
+		return dist
+
+	static func _branch_effective_len(track: Track, fork_node: int, seq: PackedInt32Array, end_j: int,
+			space: PhysicsDirectSpaceState3D, mask: int) -> float:
+		var eff := 0.0
+		var prev := fork_node
+		for j in range(0, end_j + 1):
+			var cur := seq[j]
+			eff += _edge_effective_len(track, prev, cur, space, mask)
+			prev = cur
+		return eff
 
 	static func _trace_branch(track: Track, fork_node: int, start_node: int) -> Array:
 		var seq := PackedInt32Array([start_node])
@@ -1182,7 +1499,10 @@ class Racer extends Autopilot:
 		_fork_dist = INF
 		_fork_bias_lat = 0.0
 		var track := pod.track
-		_ensure_forks(track)
+		if pod.is_inside_tree() and pod.get_world_3d() != null:
+			_ensure_forks(track, pod.get_world_3d().direct_space_state, track.collision_mask_for(-1))
+		else:
+			_ensure_forks(track)
 		if _fork_info.is_empty():
 			return
 		var pos_u := pod.global_position / Pod.UNIT
@@ -1210,7 +1530,8 @@ class Racer extends Autopilot:
 			branch = chosen
 			_own.sel = chosen
 			_plan_pts = PackedVector3Array()
-		if _fork_dist < 260.0 and track.next_count(fork_node) >= 2:
+		var fork_look := clampf(pod.speed_value * 0.68, 260.0, 560.0)
+		if _fork_dist < fork_look and track.next_count(fork_node) >= 2:
 			var nf := track.node_pos[fork_node]
 			var v0 := track.node_pos[track.next_of(fork_node, 0)] - nf
 			var v1 := track.node_pos[track.next_of(fork_node, 1)] - nf
@@ -1221,8 +1542,8 @@ class Racer extends Autopilot:
 				var vo := track.node_pos[track.next_of(fork_node, 1 - chosen)] - nf
 				var dc := vc.dot(right_f)
 				var do_lat := vo.dot(right_f)
-				if absf(dc - do_lat) > 20.0:
-					_fork_bias_lat = clampf((dc - do_lat) * 0.18, -14.0, 14.0)
+				if absf(dc - do_lat) > 18.0:
+					_fork_bias_lat = clampf((dc - do_lat) * 0.22, -18.0, 18.0)
 
 	func pick_fork(pod: Pod, fork_node: int, worst: float = 0.0, burning: bool = false) -> int:
 		if pod != null and pod.track != null:
@@ -1239,12 +1560,13 @@ class Racer extends Autopilot:
 		var short_b: int = info.short
 		var safe_b: int = info.safe
 		var prefer_high := short_b == int(info.get("high", -1))
-		# Damaged or burning pods prioritize survival over risky shortcuts (less restrictive for faster high roads).
-		var dmg_limit := 0.85 if prefer_high else (0.45 if pod.no_respawn else 0.65)
+		var gain_f := float(info.gain)
+		# Damaged or burning pods prioritize survival over risky shortcuts (less restrictive for favorite / high roads).
+		var dmg_limit := 0.85 if (pod.pacer or prefer_high) else (0.45 if pod.no_respawn else 0.65)
 		if burning or worst > dmg_limit:
 			_fork_choices[fork_node] = safe_b
 			return safe_b
-		if pod.track.next_count(fork_node) >= 2 and (_race_t < 3.5 or (float(info.gain) < 0.04 and int(info.get("high", -1)) < 0)):
+		if pod.track.next_count(fork_node) >= 2 and (_race_t < 3.5 or (not pod.pacer and gain_f < 0.04 and int(info.get("high", -1)) < 0)):
 			if not _fork_choices.has(fork_node):
 				var nf := pod.track.node_pos[fork_node]
 				var v0 := pod.track.node_pos[pod.track.next_of(fork_node, 0)] - nf
@@ -1261,10 +1583,18 @@ class Racer extends Autopilot:
 				return int(_fork_choices[fork_node])
 		if short_b == safe_b:
 			return short_b
+		if pod.pacer:
+			_fork_choices[fork_node] = short_b
+			return short_b
 		if not _fork_choices.has(fork_node):
-			var hi_base := 0.99 if (tier == "master" or pod.pacer) else (0.94 if tier == "fast" else 0.84)
-			var desire := clampf(hi_base + skill * 0.14 - caution * 0.04, 0.80, 0.99) if prefer_high \
-					else clampf(shortcut_pref * 0.65 + skill * 0.35 + minf(float(info.gain) * 1.2, 0.25) - caution * 0.15, 0.05, 0.96)
+			var desire: float
+			if prefer_high or gain_f >= 0.22:
+				var hi_base := 0.98 if tier == "master" else (0.92 if tier == "fast" else (0.78 if tier == "average" else 0.55))
+				desire = clampf(hi_base + (skill - 0.5) * 0.06 - caution * 0.03, 0.45, 0.99)
+			else:
+				desire = clampf(shortcut_pref * 0.65 + skill * 0.35 + minf(gain_f * 1.2, 0.25) - caution * 0.15, 0.05, 0.96)
+				if tier == "master":
+					desire = maxf(desire, 0.85)
 			_fork_choices[fork_node] = short_b if randf() < desire else safe_b
 		return int(_fork_choices[fork_node])
 
@@ -1308,7 +1638,7 @@ class Racer extends Autopilot:
 		var need_dodge := false
 		var block_left := false
 		var block_right := false
-		for o: Pod in pod.get_tree().get_nodes_in_group("pods"):
+		for o: Pod in get_pods_cached(pod.get_tree()):
 			if o == pod or o.dead or o.out or o.finished:
 				continue
 			var op := o.global_position / Pod.UNIT
@@ -1439,12 +1769,14 @@ class Racer extends Autopilot:
 	## Plan the boost on the run-up, using the same physical inputs as the player.
 	static func _find_climb(pts: PackedVector3Array) -> float:
 		var distance := 0.0
-		for k in range(1, pts.size()):
-			var segment := pts[k] - pts[k - 1]
-			var horizontal := Vector2(segment.x, segment.z).length()
-			if segment.y > maxf(horizontal * 0.5, 1.0):
+		var n := pts.size()
+		for k in range(1, n):
+			var seg := pts[k] - pts[k - 1]
+			var horiz_sq := seg.x * seg.x + seg.z * seg.z
+			var horizontal := sqrt(horiz_sq)
+			if seg.y > maxf(horizontal * 0.5, 1.0):
 				return distance
-			distance += segment.length()
+			distance += sqrt(horiz_sq + seg.y * seg.y)
 		return INF
 
 	## Distance along the line to the first point with no ground within 40 below it, up to reach.
@@ -1472,9 +1804,10 @@ class Racer extends Autopilot:
 				break
 			var q := pts[k]
 			var key := Vector4i(mask, roundi(q.x * 0.125), roundi(q.y * 0.125), roundi(q.z * 0.125))
+			var cv_v: Variant = _gap_cache.get(key)
 			var cv: Vector3
-			if _gap_cache.has(key):
-				cv = _gap_cache[key]
+			if cv_v != null:
+				cv = cv_v
 			else:
 				_ray_q.collision_mask = mask
 				_ray_q.from = (q + Vector3.UP * 12.0) * Pod.UNIT
@@ -1573,9 +1906,12 @@ class Racer extends Autopilot:
 		_on_cliff = narrow_cliff
 		var lo_lat := -24.0
 		var hi_lat := 24.0
+		var min_l := 64.0
+		var min_r := 64.0
+		var cliff_mask_ahead := 0
+		var left_cliff_tight := false
+		var right_cliff_tight := false
 		if _plan_left.size() > 0:
-			var min_l := 64.0
-			var min_r := 64.0
 			var end_k := mini(idx[-1], _plan_left.size() - 1)
 			var wall_floor := half_w + 3.0
 			for k in range(0, end_k + 1):
@@ -1583,13 +1919,20 @@ class Racer extends Autopilot:
 					continue
 				var lk := _plan_left[k]
 				var rk := _plan_right[k]
-				if k < _plan_cliff.size() and _plan_cliff[k] > 0.5:
-					lk = maxf(lk, wall_floor)
-					rk = maxf(rk, wall_floor)
+				if k < _plan_cliff.size():
+					var cl_k := int(roundf(_plan_cliff[k]))
+					cliff_mask_ahead |= cl_k
+					if cl_k != 0:
+						lk = maxf(lk, wall_floor)
+						rk = maxf(rk, wall_floor)
 				min_l = minf(min_l, lk)
 				min_r = minf(min_r, rk)
-			var raw_lo := -(min_l - half_w - 3.0)
-			var raw_hi := min_r - half_w - 3.0
+			left_cliff_tight = cliff_mask_ahead == 1 and min_l < 44.0 and min_r > 40.0
+			right_cliff_tight = cliff_mask_ahead == 2 and min_r < 44.0 and min_l > 40.0
+			var l_pad := half_w + (13.0 if left_cliff_tight else 3.0)
+			var r_pad := half_w + (13.0 if right_cliff_tight else 3.0)
+			var raw_lo := -(min_l - l_pad)
+			var raw_hi := min_r - r_pad
 			if raw_lo <= raw_hi:
 				lo_lat = clampf(raw_lo, -22.0, 18.0)
 				hi_lat = clampf(raw_hi, -18.0, 22.0)
@@ -1597,16 +1940,20 @@ class Racer extends Autopilot:
 				var mid_tight := clampf(0.5 * (min_r - min_l), -18.0, 18.0)
 				lo_lat = mid_tight
 				hi_lat = mid_tight
+		var one_sided_pinch := not narrow_cliff and minf(min_l, min_r) < 20.0 and maxf(min_l, min_r) > 36.0
 		var asym_mid := clampf(0.5 * (lo_lat + hi_lat), -16.0, 16.0) if (lo_lat > 0.0 or hi_lat < 0.0) \
-				else (clampf((hi_lat + lo_lat) * 0.25, -8.0, 8.0) if (absf(hi_lat + lo_lat) > 10.0 and not narrow_cliff) else 0.0)
-		var road_mid := asym_mid
-		_corr_mid = asym_mid
+				else (clampf(0.5 * (lo_lat + hi_lat), -14.0, 14.0) if one_sided_pinch \
+				else (clampf((hi_lat + lo_lat) * 0.25, -8.0, 8.0) if (absf(hi_lat + lo_lat) > 10.0 and not narrow_cliff) else 0.0))
+		var road_mid := clampf(12.0 if left_cliff_tight else -12.0, lo_lat, hi_lat) if (left_cliff_tight or right_cliff_tight) else asym_mid
+		_corr_mid = road_mid
 		var safe_lat := clampf(lateral, minf(maxf(lo_lat, -24.0), hi_lat), maxf(minf(hi_lat, 24.0), lo_lat))
 		if not launching and pod.surface_speed_factor < 0.95 and not _plan_trac.is_empty() and _plan_trac[0] >= 0.99:
 			safe_lat = clampf(safe_lat, minf(maxf(lo_lat, -10.0), hi_lat), maxf(minf(hi_lat, 10.0), lo_lat))
 		if launching:
 			safe_lat = clampf(lateral, lo_lat, hi_lat)
-		if _fork_dist < 260.0 and _fork_bias_lat != 0.0 and not narrow_cliff:
+		var fork_look := clampf(pod.speed_value * 0.68, 260.0, 560.0)
+		var fork_aligning := _fork_dist < fork_look and _fork_bias_lat != 0.0 and not narrow_cliff
+		if fork_aligning:
 			safe_lat = clampf(_fork_bias_lat, minf(maxf(lo_lat, -20.0), hi_lat), maxf(minf(hi_lat, 20.0), lo_lat))
 		var eff_gap_lat := minf(_gap, _prof_gap)
 		var eff_gap_len_lat := _prof_gap_len if (_prof_gap <= _gap + 32.0 and _prof_gap < INF) else _gap_len
@@ -1654,7 +2001,7 @@ class Racer extends Autopilot:
 				and worst < health_cap and not burning \
 				and not pod.boosting and not pod.airborne and _limit > pod.speed_value * 1.55 \
 				and _hazard > pod.speed_value * 1.3 and pod.vibration < 0.20
-		var pods := pod.get_tree().get_nodes_in_group("pods")
+		var pods := get_pods_cached(pod.get_tree())
 		if can_ram:
 			var pack_near := 0
 			for o: Pod in pods:
@@ -1746,12 +2093,18 @@ class Racer extends Autopilot:
 				var road_paved := _plan_trac.size() <= k_mid or _plan_trac[k_mid] >= 0.99
 				var max_cut := 12.0 if road_paved else 6.0
 				var inside_edge := minf(hi_lat - 6.0, max_cut) if turn_right > 0.0 else maxf(lo_lat + 6.0, -max_cut)
+				if left_cliff_tight:
+					inside_edge = maxf(inside_edge, 0.0)
+				elif right_cliff_tight:
+					inside_edge = minf(inside_edge, 0.0)
 				var cut_w := clampf(absf(turn_right) * 1.6, 0.0, 1.0) * clampf(_style_apex / 11.0, 0.45, 1.0) * apex_blend * (1.0 if clear_road else 0.40)
 				apex_pref = lerpf(road_mid, inside_edge, cut_w)
 			elif not pod.no_respawn and lo_lat < -16.0 and hi_lat > 16.0 and _style_apex > 0.5 and absf(turn_right) > 0.14:
-				apex_pref = clampf(road_mid + turn_right * _style_apex * apex_blend, maxf(lo_lat + 6.0, -14.0), minf(hi_lat - 6.0, 14.0))
+				var a_lo := 0.0 if left_cliff_tight else maxf(lo_lat + 6.0, -14.0)
+				var a_hi := 0.0 if right_cliff_tight else minf(hi_lat - 6.0, 14.0)
+				apex_pref = clampf(road_mid + turn_right * _style_apex * apex_blend, minf(a_lo, a_hi), maxf(a_lo, a_hi))
 		var pref_lat := safe_lat
-		if not launching and not narrow_cliff and eff_gap_lat >= 260.0:
+		if not launching and not narrow_cliff and not fork_aligning and eff_gap_lat >= 260.0:
 			if absf(turn_right) > 0.10:
 				pref_lat = lerpf(safe_lat * (0.5 if clear_road else 0.85), apex_pref, apex_blend if clear_road else apex_blend * 0.45)
 			elif clear_road:
@@ -1885,13 +2238,16 @@ class Racer extends Autopilot:
 				elif cur_blocked and ca.y < 52.0 and ca.z > 105.0:
 					_boxed_in = true
 					_boxed_brake = true
-		var cur_free := _path_free_cached(space, mask, pts, idx, ck_pts, here, clampf(cur_lat, lo_lat, hi_lat), pod.up, half_w, _ck_floor)
 		# Only cap speed at HAZARD_SPEED when the chosen path itself is obstructed or we have not
 		# yet settled onto a clear bypass lane; never brake on a clear overtake line just because off=0 is blocked.
 		if found:
-			var lane_haz_lim := minf(maxf(pod.speed_value * 0.22, 95.0), 145.0) if pro_lat else INF
-			if cur_free < lane_haz_lim and absf(cur_lat - best) > 4.5:
-				_hazard = cur_free
+			var lane_haz_lim := minf(maxf(pod.speed_value * 0.38, 120.0), 260.0) if pro_lat else INF
+			if absf(cur_lat - best) > 4.5:
+				var cur_free := _path_free_cached(space, mask, pts, idx, ck_pts, here, clampf(cur_lat, -24.0, 24.0), pod.up, half_w, _ck_floor)
+				if cur_free < lane_haz_lim:
+					_hazard = cur_free
+				else:
+					_hazard = INF
 			else:
 				_hazard = INF
 		else:
@@ -2003,16 +2359,20 @@ class Racer extends Autopilot:
 
 	## The line ahead from the pod's own cursor, a point every STEP units.
 	func _sample(_pod: Pod, horizon: float) -> PackedVector3Array:
-		var pts := PackedVector3Array()
-		_plan_n0.clear()
-		_plan_n1.clear()
-		_plan_sd.clear()
+		var est := int(horizon / STEP) + 8
+		if _plan_pts.size() < est:
+			_plan_pts.resize(est)
+			_plan_n0.resize(est)
+			_plan_n1.resize(est)
+			_plan_sd.resize(est)
 		var c := _own.copy()
 		c.normalize()
-		pts.append(c.point())
-		_plan_n0.append(c.n0)
-		_plan_n1.append(c.n1)
-		_plan_sd.append(0.0)
+		var out_n := 0
+		_plan_pts[0] = c.point()
+		_plan_n0[0] = c.n0
+		_plan_n1[0] = c.n1
+		_plan_sd[0] = 0.0
+		out_n = 1
 		var first_sd_set := false
 		var run := 0.0
 		var next_distance := STEP
@@ -2021,40 +2381,254 @@ class Racer extends Autopilot:
 			var times: PackedFloat32Array = cached[0]
 			var line: PackedVector3Array = cached[1]
 			var distances: PackedFloat32Array = cached[2]
-			var index := mini(times.bsearch(c.t, false), times.size() - 1)
-			# Start at the actual cursor, including the fractional first polyline edge.
-			var start_distance := distances[index] - c.point().distance_to(line[index])
+			var index := 0
+			var start_distance := 0.0
+			if segment_index == 0:
+				index = mini(times.bsearch(c.t, false), times.size() - 1)
+				# Start at the actual cursor, including the fractional first polyline edge.
+				start_distance = distances[index] - c.point().distance_to(line[index])
 			if not first_sd_set:
 				_plan_sd[0] = maxf(start_distance, 0.0)
 				first_sd_set = true
 			next_distance += start_distance
 			var length := distances[-1]
+			var d_sz := distances.size()
+			var sn0 := c.n0
+			var sn1 := c.n1
 			while next_distance <= length:
-				index = distances.bsearch(next_distance)
+				while index + 1 < d_sz and distances[index] < next_distance:
+					index += 1
 				var before := maxi(index - 1, 0)
-				var edge := distances[index] - distances[before]
-				var fraction := (next_distance - distances[before]) / edge if edge > 0.00001 else 0.0
-				pts.append(line[before].lerp(line[index], clampf(fraction, 0.0, 1.0)))
-				_plan_n0.append(c.n0)
-				_plan_n1.append(c.n1)
-				_plan_sd.append(next_distance)
+				var d_idx := distances[index]
+				var d_bef := distances[before]
+				var edge := d_idx - d_bef
+				var fraction := clampf((next_distance - d_bef) / edge, 0.0, 1.0) if edge > 0.00001 else 0.0
+				if out_n >= _plan_pts.size():
+					var grow := _plan_pts.size() + 64
+					_plan_pts.resize(grow)
+					_plan_n0.resize(grow)
+					_plan_n1.resize(grow)
+					_plan_sd.resize(grow)
+				_plan_pts[out_n] = line[before].lerp(line[index], fraction)
+				_plan_n0[out_n] = sn0
+				_plan_n1[out_n] = sn1
+				_plan_sd[out_n] = next_distance
+				out_n += 1
 				run += STEP
 				if run >= horizon:
-					return pts
+					_plan_pts.resize(out_n)
+					_plan_n0.resize(out_n)
+					_plan_n1.resize(out_n)
+					_plan_sd.resize(out_n)
+					return _plan_pts
 				next_distance += STEP
 			next_distance -= length
 			c.t = 1.0
 			c.normalize()
 			if c.at_end:
 				break
-		return pts
+		_plan_pts.resize(out_n)
+		_plan_n0.resize(out_n)
+		_plan_n1.resize(out_n)
+		_plan_sd.resize(out_n)
+		return _plan_pts
 
-	## Lazy per-segment geometric corridor scanner shared across all racers for the active track.
-	static func _segment_profile(c_n0: int, c_n1: int, track: Track, space: PhysicsDirectSpaceState3D, mask: int) -> Array:
+	static func _ensure_seg_cache(track: Track) -> void:
 		if _profile_track == null or _profile_track.get_ref() != track or _profile_mirrored != track.mirrored:
 			_profile_track = weakref(track)
 			_profile_mirrored = track.mirrored
 			_seg_profiles.clear()
+			_seg_8u.clear()
+			_seg_prof_8u.clear()
+
+	static func _sample_segment_8u(n0: int, n1: int, track: Track) -> Array:
+		_ensure_seg_cache(track)
+		var key := Vector2i(n0, n1)
+		var existing: Variant = _seg_8u.get(key)
+		if existing != null:
+			return existing
+		var tmp := SplineCursor.new(track)
+		tmp.n0 = n0
+		tmp.n1 = n1
+		var cached := _sample_segment(tmp)
+		var line: PackedVector3Array = cached[1]
+		var distances: PackedFloat32Array = cached[2]
+		var seg_len := distances[-1] if not distances.is_empty() else 0.0
+		var d_sz := distances.size()
+		var pts_8 := PackedVector3Array()
+		var sd_8 := PackedFloat32Array()
+		var est := int(seg_len / STEP) + 2
+		pts_8.resize(est)
+		sd_8.resize(est)
+		var out_n := 0
+		var idx := 0
+		var d_at := 0.0
+		while d_at <= seg_len + 0.001:
+			while idx + 1 < d_sz and distances[idx] < d_at:
+				idx += 1
+			var before := maxi(idx - 1, 0)
+			var d_idx := distances[idx]
+			var d_bef := distances[before]
+			var edge := d_idx - d_bef
+			var frac := clampf((d_at - d_bef) / edge, 0.0, 1.0) if edge > 0.00001 else 0.0
+			if out_n >= pts_8.size():
+				pts_8.resize(out_n + 8)
+				sd_8.resize(out_n + 8)
+			pts_8[out_n] = line[before].lerp(line[idx], frac)
+			sd_8[out_n] = d_at
+			out_n += 1
+			d_at += STEP
+		pts_8.resize(out_n)
+		sd_8.resize(out_n)
+		var res := [pts_8, sd_8, seg_len]
+		_seg_8u[key] = res
+		return res
+
+	static func _segment_profile_8u(n0: int, n1: int, track: Track, space: PhysicsDirectSpaceState3D, mask: int) -> Array:
+		_ensure_seg_cache(track)
+		var key := Vector3i(n0, n1, mask)
+		var existing: Variant = _seg_prof_8u.get(key)
+		if existing != null:
+			return existing
+		var s8 := _sample_segment_8u(n0, n1, track)
+		var sd_8: PackedFloat32Array = s8[1]
+		var n := sd_8.size()
+		var prof := _segment_profile(n0, n1, track, space, mask)
+		var dists: PackedFloat32Array = prof[0]
+		var p_l: PackedFloat32Array = prof[1]
+		var p_r: PackedFloat32Array = prof[2]
+		var p_cl: PackedFloat32Array = prof[3]
+		var p_g: PackedFloat32Array = prof[4]
+		var p_gr: PackedFloat32Array = prof[5]
+		var p_tr: PackedFloat32Array = prof[6]
+		var prof_len := dists.size() - 1
+		var pg_last := p_gr.size() - 1
+		var l8 := PackedFloat32Array(); l8.resize(n)
+		var r8 := PackedFloat32Array(); r8.resize(n)
+		var cl8 := PackedFloat32Array(); cl8.resize(n)
+		var g8 := PackedFloat32Array(); g8.resize(n)
+		var gr8 := PackedFloat32Array(); gr8.resize(n)
+		var tr8 := PackedFloat32Array(); tr8.resize(n)
+		var has_gap := false
+		var idx := 0
+		for k in n:
+			var sd_k := sd_8[k]
+			while idx < prof_len and dists[idx + 1] > dists[idx] and dists[idx + 1] + dists[idx] < sd_k * 2.0:
+				idx += 1
+			var gv := p_g[idx]
+			if gv > 0.5:
+				has_gap = true
+			l8[k] = p_l[idx]
+			r8[k] = p_r[idx]
+			cl8[k] = p_cl[idx]
+			g8[k] = gv
+			var pidx := idx if idx <= pg_last else pg_last
+			gr8[k] = p_gr[pidx]
+			tr8[k] = p_tr[pidx]
+		var res := [l8, r8, cl8, g8, gr8, tr8, has_gap]
+		_seg_prof_8u[key] = res
+		return res
+
+	func _sample_and_profile(pod: Pod, horizon: float) -> void:
+		_prof_gap = INF
+		_prof_gap_len = 0.0
+		_prof_gap_drop = 0.0
+		_plan_start_err = 0.0
+		_plan_pts.clear()
+		var use_prof := not (pod.zon or pod.zoff) and pod.is_inside_tree() and pod.get_world_3d() != null \
+				and pod.track != null and pod.track.node_count > 0
+		if use_prof:
+			_plan_left.clear()
+			_plan_right.clear()
+			_plan_cliff.clear()
+			_plan_gap.clear()
+			_plan_grip.clear()
+			_plan_trac.clear()
+		else:
+			_plan_left.resize(0)
+			_plan_right.resize(0)
+			_plan_cliff.resize(0)
+			_plan_gap.resize(0)
+			_plan_grip.resize(0)
+			_plan_trac.resize(0)
+		var space: PhysicsDirectSpaceState3D = pod.get_world_3d().direct_space_state if use_prof else null
+		var mask := pod.track.collision_mask_for(pod.collision_toggles) if use_prof else 0
+		var max_n := int(horizon / STEP) + 2
+		var c := _own.copy()
+		c.normalize()
+		var any_gap := false
+		for segment_index in 8000:
+			var sn0 := c.n0
+			var sn1 := c.n1
+			var s8 := _sample_segment_8u(sn0, sn1, pod.track)
+			var pts_8: PackedVector3Array = s8[0]
+			var seg_n := pts_8.size()
+			var i0 := 0
+			if segment_index == 0:
+				var cached := _sample_segment(c)
+				var times: PackedFloat32Array = cached[0]
+				var line: PackedVector3Array = cached[1]
+				var distances: PackedFloat32Array = cached[2]
+				var index := mini(times.bsearch(c.t, false), times.size() - 1)
+				var start_d := maxf(distances[index] - c.point().distance_to(line[index]), 0.0)
+				i0 = clampi(int(roundf(start_d / STEP)), 0, seg_n - 1)
+				_plan_start_err = (start_d - float(i0) * STEP) / STEP
+			elif seg_n > 0 and _plan_pts.size() > 0 and _plan_pts[-1].distance_squared_to(pts_8[0]) < 16.0:
+				i0 = 1
+			var take := mini(seg_n - i0, max_n - _plan_pts.size())
+			if take > 0:
+				var full := (i0 == 0 and take == seg_n)
+				var i1 := i0 + take
+				_plan_pts.append_array(pts_8 if full else pts_8.slice(i0, i1))
+				if use_prof:
+					var p8 := _segment_profile_8u(sn0, sn1, pod.track, space, mask)
+					if bool(p8[6]):
+						any_gap = true
+					_plan_left.append_array((p8[0] as PackedFloat32Array) if full else (p8[0] as PackedFloat32Array).slice(i0, i1))
+					_plan_right.append_array((p8[1] as PackedFloat32Array) if full else (p8[1] as PackedFloat32Array).slice(i0, i1))
+					_plan_cliff.append_array((p8[2] as PackedFloat32Array) if full else (p8[2] as PackedFloat32Array).slice(i0, i1))
+					_plan_gap.append_array((p8[3] as PackedFloat32Array) if full else (p8[3] as PackedFloat32Array).slice(i0, i1))
+					_plan_grip.append_array((p8[4] as PackedFloat32Array) if full else (p8[4] as PackedFloat32Array).slice(i0, i1))
+					_plan_trac.append_array((p8[5] as PackedFloat32Array) if full else (p8[5] as PackedFloat32Array).slice(i0, i1))
+			if _plan_pts.size() >= max_n:
+				break
+			c.t = 1.0
+			c.normalize()
+			if c.at_end:
+				break
+		if any_gap:
+			var n := _plan_gap.size()
+			var prof_gap_done := false
+			var gap_start_y := 0.0
+			for k in n:
+				var g := _plan_gap[k]
+				if g > 0.5:
+					if k > 0 and _prof_gap == INF:
+						_prof_gap = float(k) * STEP
+						gap_start_y = _plan_pts[k - 1].y
+					if _prof_gap != INF:
+						_prof_gap_len += STEP
+				elif _prof_gap != INF:
+					_prof_gap_drop = gap_start_y - _plan_pts[k].y
+					prof_gap_done = true
+					break
+			if _prof_gap != INF and not prof_gap_done and n > 0:
+				_prof_gap_drop = gap_start_y - _plan_pts[n - 1].y
+			if _prof_gap == INF and n > 0 and _plan_gap[0] > 0.5:
+				_prof_gap = 0.0
+				var end_k := 0
+				for k_g in n:
+					if _plan_gap[k_g] > 0.5:
+						_prof_gap_len += STEP
+						end_k = k_g + 1
+					else:
+						end_k = k_g
+						break
+				_prof_gap_drop = _plan_pts[0].y - _plan_pts[mini(end_k, n - 1)].y
+
+	## Lazy per-segment geometric corridor scanner shared across all racers for the active track.
+	static func _segment_profile(c_n0: int, c_n1: int, track: Track, space: PhysicsDirectSpaceState3D, mask: int) -> Array:
+		_ensure_seg_cache(track)
 		var key := Vector3i(c_n0, c_n1, mask)
 		if _seg_profiles.has(key):
 			return _seg_profiles[key]
@@ -2072,6 +2646,7 @@ class Racer extends Autopilot:
 		var gap := PackedFloat32Array()
 		var p_grip := PackedFloat32Array()
 		var p_trac := PackedFloat32Array()
+		var all_mask := track.collision_mask_for(-1)
 		var d_at := 0.0
 		var have_prev_road := false
 		var prev_road_y := 0.0
@@ -2093,6 +2668,10 @@ class Racer extends Autopilot:
 			_ray_q.from = (p + Vector3.UP * 12.0) * Pod.UNIT
 			_ray_q.to = (p - Vector3.UP * 220.0) * Pod.UNIT
 			var fl := space.intersect_ray(_ray_q)
+			if fl.is_empty() and all_mask != mask:
+				# Future un-toggled zone stretches ahead still have real road geometry; retry with all layers.
+				_ray_q.collision_mask = all_mask
+				fl = space.intersect_ray(_ray_q)
 			# A ray straight down from the line can hit the side face of an overhead ramp,
 			# bridge or arch before reaching the drivable road below. Skip those non-floor
 			# faces unless they are marked as a fall/pit surface.
@@ -2172,7 +2751,7 @@ class Racer extends Autopilot:
 				if (w_l < 4.5 and w_r < 4.5) or (is_fg_seg and (w_l < 14.0 or w_r < 14.0)):
 					w_l = maxf(w_l, 22.0)
 					w_r = maxf(w_r, 22.0)
-				var cliff_f := 0.0
+				var cliff_bits := 0
 				# A wall-less side can still be a bank/drop-off edge: scan the shoulder and cap
 				# the corridor where the ground falls clearly below the road surface.
 				if not is_fg_seg:
@@ -2190,17 +2769,17 @@ class Racer extends Autopilot:
 							if drop_bad:
 								if side < 0.0:
 									w_l = minf(w_l, off)
-									cliff_f += 1.0
+									cliff_bits |= 1
 								else:
 									w_r = minf(w_r, off)
-									cliff_f += 2.0
+									cliff_bits |= 2
 								break
 					var probe_l := minf(w_l * 0.85, 18.0)
 					_ray_q.from = (o - right * probe_l + Vector3.UP * 6.0) * Pod.UNIT
 					_ray_q.to = (o - right * probe_l - Vector3.UP * 38.0) * Pod.UNIT
 					var cfl := space.intersect_ray(_ray_q)
 					if cfl.is_empty() or (cfl.normal as Vector3).y <= 0.35:
-						cliff_f += 1.0
+						cliff_bits |= 1
 						w_l = minf(w_l, 8.0)
 						_ray_q.from = (o - right * 10.0 + Vector3.UP * 6.0) * Pod.UNIT
 						_ray_q.to = (o - right * 10.0 - Vector3.UP * 38.0) * Pod.UNIT
@@ -2212,7 +2791,7 @@ class Racer extends Autopilot:
 					_ray_q.to = (o + right * probe_r - Vector3.UP * 38.0) * Pod.UNIT
 					var cfr := space.intersect_ray(_ray_q)
 					if cfr.is_empty() or (cfr.normal as Vector3).y <= 0.35:
-						cliff_f += 2.0
+						cliff_bits |= 2
 						w_r = minf(w_r, 8.0)
 						_ray_q.from = (o + right * 10.0 + Vector3.UP * 6.0) * Pod.UNIT
 						_ray_q.to = (o + right * 10.0 - Vector3.UP * 38.0) * Pod.UNIT
@@ -2222,7 +2801,7 @@ class Racer extends Autopilot:
 				dists.append(sd)
 				left_c.append(w_l)
 				right_c.append(w_r)
-				cliff.append(cliff_f)
+				cliff.append(float(cliff_bits))
 				gap.append(0.0)
 				p_grip.append(g_skid)
 				p_trac.append(g_trac)
@@ -2257,30 +2836,49 @@ class Racer extends Autopilot:
 		_plan_trac.resize(n)
 		var last_n0 := -1
 		var last_n1 := -1
-		var prof := []
+		var dists := PackedFloat32Array()
+		var p_l := PackedFloat32Array()
+		var p_r := PackedFloat32Array()
+		var p_cl := PackedFloat32Array()
+		var p_g := PackedFloat32Array()
+		var p_gr := PackedFloat32Array()
+		var p_tr := PackedFloat32Array()
+		var prof_len := 0
+		var pg_last := 0
+		var idx := 0
 		var prof_gap_done := false
 		var gap_start_y := 0.0
+		var inv_step := 1.0 / PROF_STEP
 		for k in n:
 			var sn0 := _plan_n0[k]
 			var sn1 := _plan_n1[k]
+			var sd_k := _plan_sd[k]
 			if sn0 != last_n0 or sn1 != last_n1:
 				last_n0 = sn0
 				last_n1 = sn1
-				prof = _segment_profile(sn0, sn1, pod.track, space, mask)
-			var dists: PackedFloat32Array = prof[0]
-			var idx := mini(dists.bsearch(_plan_sd[k]), dists.size() - 1)
-			if idx > 0 and absf(dists[idx] - _plan_sd[k]) > absf(dists[idx - 1] - _plan_sd[k]):
-				idx -= 1
-			var g: float = (prof[4] as PackedFloat32Array)[idx]
-			_plan_left[k] = (prof[1] as PackedFloat32Array)[idx]
-			_plan_right[k] = (prof[2] as PackedFloat32Array)[idx]
-			_plan_cliff[k] = (prof[3] as PackedFloat32Array)[idx]
+				var prof := _segment_profile(sn0, sn1, pod.track, space, mask)
+				dists = prof[0]
+				p_l = prof[1]
+				p_r = prof[2]
+				p_cl = prof[3]
+				p_g = prof[4]
+				p_gr = prof[5]
+				p_tr = prof[6]
+				prof_len = dists.size() - 1
+				pg_last = p_gr.size() - 1
+				idx = clampi(int(roundf(sd_k * inv_step)), 0, prof_len)
+				while idx > 0 and dists[idx] + dists[idx - 1] > sd_k * 2.0:
+					idx -= 1
+			while idx < prof_len and dists[idx + 1] > dists[idx] and dists[idx + 1] + dists[idx] < sd_k * 2.0:
+				idx += 1
+			var g := p_g[idx]
+			_plan_left[k] = p_l[idx]
+			_plan_right[k] = p_r[idx]
+			_plan_cliff[k] = p_cl[idx]
 			_plan_gap[k] = g
-			var pg: PackedFloat32Array = prof[5]
-			var pt: PackedFloat32Array = prof[6]
-			var pidx := clampi(idx, 0, pg.size() - 1)
-			_plan_grip[k] = pg[pidx]
-			_plan_trac[k] = pt[pidx]
+			var pidx := idx if idx <= pg_last else pg_last
+			_plan_grip[k] = p_gr[pidx]
+			_plan_trac[k] = p_tr[pidx]
 			if not prof_gap_done:
 				if g > 0.5:
 					if k > 0 and _prof_gap == INF:
@@ -2343,39 +2941,54 @@ class Racer extends Autopilot:
 		if pod.speed_value < 80.0:
 			return false
 		var st := pod.stats
+		var max_spd := st.max_speed
+		var accel_s := st.acceleration
+		var air_brk := st.air_brake
+		var bst_thr := st.boost_thrust
+		var is_gnd := pod.ground_dist < 15.0
+		var sf := pod.surface_speed_factor if is_gnd else 1.0
+		var sb := pod.surface_speed_bonus
 		var a := pod.accel_thrust
-		var v0_flat := a * st.max_speed / (st.acceleration + a)
-		if pod.ground_dist < 15.0:
-			v0_flat *= pod.surface_speed_factor
-		v0_flat += pod.surface_speed_bonus
-		v0_flat += bv * st.boost_thrust / (bv + 0.33) if bv > 0.001 else 0.0
+		var v0_flat := (a * max_spd / (accel_s + a)) * sf + sb + (bv * bst_thr / (bv + 0.33) if bv > 0.001 else 0.0)
 		var slope_extra := clampf(pod.speed_value - v0_flat, 0.0, 260.0)
+		var tm_boost := (0.48 if pod.no_respawn else (0.74 if tier == "master" else (0.70 if tier == "fast" else (0.58 if tier == "average" else 0.54)))) if boosting_wait else 1.0
+		var v_cap := (max_spd + (bst_thr if (boosting_wait or bv > 0.001) else 0.0)) * sf + sb + slope_extra
+		if _limit * tm_boost >= v_cap:
+			return false
+		var thr_rate := 1.5 * 1.32 if pod.pitch > 0.2 else 1.5
 		var s := 0.0
 		var t := 0.0
 		var k := 0
-		var dt := 1.0 / 30.0
-		while k < lim.size() and t < 8.0:
+		var lim_sz := lim.size()
+		var dt1 := 1.0 / 30.0
+		var r_a1 := air_brk / (air_brk + 33.333336 * dt1)
+		var r_b1 := 5.0 / (5.0 + 33.333336 * dt1)
+		var dt2 := 1.0 / 12.0
+		var r_a2 := pow(r_a1, 2.5)
+		var r_b2 := pow(r_b1, 2.5)
+		var r_sl2 := pow(0.82, 2.5)
+		while k < lim_sz and t < 8.0:
+			var step_dt := dt1 if t < 1.2 else dt2
 			var in_boost := boosting_wait and t < wait
 			if t < wait:
 				if in_boost:
-					a += dt * 4.0
-					bv += 1.5 * dt
+					a += step_dt * 4.0
+					bv += 1.5 * step_dt
 				else:
-					a += dt * (1.5 * 1.32 if pod.pitch > 0.2 else 1.5)
-			else:
-				a *= st.air_brake / (st.air_brake + 33.333336 * dt)
-				bv *= 5.0 / (5.0 + 33.333336 * dt)
+					a += step_dt * thr_rate
+			elif t < 1.2:
+				a *= r_a1
+				bv *= r_b1
 				slope_extra *= 0.82
-			var v := a * st.max_speed / (st.acceleration + a)
-			if pod.ground_dist < 15.0:
-				v *= pod.surface_speed_factor
-			v += pod.surface_speed_bonus
-			v += bv * st.boost_thrust / (bv + 0.33) if bv > 0.001 else 0.0
-			v += slope_extra
-			s += v * dt
-			t += dt
-			var turn_mult := (0.48 if pod.no_respawn else (0.85 if tier == "master" else (0.70 if tier == "fast" else (0.58 if tier == "average" else 0.54)))) if in_boost else 1.0
-			while k < lim.size() and dist[k] <= s:
+			else:
+				a *= r_a2
+				bv *= r_b2
+				slope_extra *= r_sl2
+			var v := (a * max_spd / (accel_s + a)) * sf + sb + (bv * bst_thr / (bv + 0.33) if bv > 0.001 else 0.0) + slope_extra
+			s += v * step_dt
+			t += step_dt
+			var turn_mult := tm_boost if in_boost else 1.0
+			while k < lim_sz and dist[k] <= s:
 				if v > lim[k] * turn_mult:
 					return true
 				k += 1

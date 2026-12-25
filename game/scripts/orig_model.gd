@@ -9,7 +9,10 @@ const AXES := Basis(Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0))
 const VERTEX := 28   # float pos[3], u8 rgba[4], float uv[2], s8 normal[3] + pad
 
 var model_id := -1
-var animate := true
+var animate := true:
+	set(v):
+		animate = v
+		_sync_anim_processing()
 ## The hangar has a separate walking pilot. Race models keep their seated pilot.
 var hide_seated_pilot := false
 var removed_seated_surfaces := 0
@@ -150,7 +153,18 @@ func load_model(id: int, surface_shaded := false, unshaded_textures: Array[int] 
 		_anims.append({node = int(a.get("node", -1)), mat = int(a.get("mat", -1)), state = state,
 				mats = a.get("mats", []), frames = a.get("frames", []), shown = -1})
 	_animate(0.0)
+	_sync_anim_processing()
 	return true
+
+
+func _ready() -> void:
+	_sync_anim_processing()
+
+
+func _sync_anim_processing() -> void:
+	var on := animate and not _anims.is_empty()
+	set_process(on)
+	set_physics_process(on)
 
 
 ## The converted alt models duplicate the separately identified part59 pilot geometry
@@ -389,6 +403,7 @@ func reset_fx_anims(speed := 1.0) -> void:
 		s.erase("hi")
 		a.shown = -1
 	_animate(0.0)
+	_sync_anim_processing()
 
 
 ## swrModel_AnyFxAnimDone 0x46d650: true when no animations exist or any non-looping FX track

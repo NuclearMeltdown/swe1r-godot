@@ -24,6 +24,8 @@ var _pool_pos := PackedVector3Array()
 var _pool_col := PackedColorArray()
 var _pool_rng := PackedFloat32Array()
 var _pool_eng := PackedFloat32Array()
+var _occ_frame := -1
+var _occ_cache := {}
 
 
 func _ready() -> void:
@@ -128,8 +130,12 @@ func _process(_dt: float) -> void:
 	if track == null or camera == null:
 		return
 	_update_pool(camera)
+	var pf := Engine.get_physics_frames()
+	if pf != _occ_frame:
+		_occ_frame = pf
+		_occ_cache.clear()
 	var candidates := project_lights(camera, get_viewport().get_visible_rect().size,
-			track.light_streaks, track.collision_mask_for(track.visual_toggles), track.light_streak_distance)
+			track.light_streaks, track.collision_mask_for(track.visual_toggles), track.light_streak_distance, _occ_cache)
 	var tint := Color(1, 1, 1, 128.0 / 255.0 if get_tree().paused else 1.0)
 	for i in candidates.size():
 		var light: Dictionary = candidates[i]
@@ -142,7 +148,7 @@ func _process(_dt: float) -> void:
 ## At most ten visible source points, in archive order, as the original forty-entry pool.
 ## Coordinates/sizes remain in 320x240 design space at every display resolution.
 static func project_lights(camera: Camera3D, viewport: Vector2, points: PackedVector3Array,
-		mask: int, reach := 1500.0) -> Array[Dictionary]:
+		mask: int, reach := 1500.0, occ_cache: Variant = null) -> Array[Dictionary]:
 	var result: Array[Dictionary] = []
 	var k := viewport.y / Ui320.H
 	if k <= 0.0:
@@ -167,10 +173,17 @@ static func project_lights(camera: Camera3D, viewport: Vector2, points: PackedVe
 		if p.x <= 0.0 or p.x >= width or p.y <= 0.0 or p.y >= Ui320.H:
 			continue
 		# Stop just before the light so its own lamp geometry cannot hide the sprite.
-		var d_len := sqrt(d2)
-		_ray_q.to = point - (delta / maxf(d_len, 1e-5)) * 0.25 * Pod.UNIT
-		if not space.intersect_ray(_ray_q).is_empty():
-			continue
+		if occ_cache is Dictionary and (occ_cache as Dictionary).has(i):
+			if bool((occ_cache as Dictionary)[i]):
+				continue
+		else:
+			var d_len := sqrt(d2)
+			_ray_q.to = point - (delta / maxf(d_len, 1e-5)) * 0.25 * Pod.UNIT
+			var blocked := not space.intersect_ray(_ray_q).is_empty()
+			if occ_cache is Dictionary:
+				(occ_cache as Dictionary)[i] = blocked
+			if blocked:
+				continue
 		var depth := -(camera.global_transform.affine_inverse() * point).z / Pod.UNIT
 		var scale := minf(2.0, 100.0 / depth) if depth > 0.1 else 2.0
 		result.append({pos = p, scale = scale, rotation = (width * 0.5 - p.x) / 3.0, source = i})

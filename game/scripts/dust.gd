@@ -417,6 +417,7 @@ var _puff_count := 0
 var _puff_overwrite := 0
 var _puff_buf := PackedFloat32Array()
 var _mm: MultiMeshInstance3D
+var _step_acc := 0.0
 var _ribbons: Array[SandRibbon] = []
 var _rib_buf := PackedFloat32Array()
 var _ribbon_mi: MultiMeshInstance3D
@@ -507,19 +508,20 @@ func _ready() -> void:
 
 
 func _ensure_multimesh() -> void:
+	var cap := _max_puffs_cap()
 	if _mm == null:
-		_puff_buf.resize(MAX_PUFFS * MM_STRIDE)
-		_p_pos.resize(MAX_PUFFS)
-		_p_vel.resize(MAX_PUFFS)
-		_p_age.resize(MAX_PUFFS)
-		_p_dur.resize(MAX_PUFFS)
-		_p_rot.resize(MAX_PUFFS)
-		_p_spin.resize(MAX_PUFFS)
-		_p_s0.resize(MAX_PUFFS)
-		_p_s1.resize(MAX_PUFFS)
-		_p_ember.resize(MAX_PUFFS)
-		_p_col.resize(MAX_PUFFS)
-		_p_kind.resize(MAX_PUFFS)
+		_puff_buf.resize(cap * MM_STRIDE)
+		_p_pos.resize(cap)
+		_p_vel.resize(cap)
+		_p_age.resize(cap)
+		_p_dur.resize(cap)
+		_p_rot.resize(cap)
+		_p_spin.resize(cap)
+		_p_s0.resize(cap)
+		_p_s1.resize(cap)
+		_p_ember.resize(cap)
+		_p_col.resize(cap)
+		_p_kind.resize(cap)
 		_mm = MultiMeshInstance3D.new()
 		_mm.name = "DustCloudPool"
 		_mm.top_level = true
@@ -532,11 +534,27 @@ func _ensure_multimesh() -> void:
 		mm.use_colors = true
 		mm.use_custom_data = true
 		mm.mesh = _vol_box_mesh()
-		mm.instance_count = MAX_PUFFS
+		mm.instance_count = cap
 		mm.visible_instance_count = 0
 		_mm.multimesh = mm
 		_mm.material_override = smoke_material()
 		add_child(_mm)
+	elif _mm.multimesh.instance_count != cap:
+		_puff_count = mini(_puff_count, cap)
+		_puff_overwrite %= cap
+		_puff_buf.resize(cap * MM_STRIDE)
+		_p_pos.resize(cap)
+		_p_vel.resize(cap)
+		_p_age.resize(cap)
+		_p_dur.resize(cap)
+		_p_rot.resize(cap)
+		_p_spin.resize(cap)
+		_p_s0.resize(cap)
+		_p_s1.resize(cap)
+		_p_ember.resize(cap)
+		_p_col.resize(cap)
+		_p_kind.resize(cap)
+		_mm.multimesh.instance_count = cap
 	if _ribbon_mi == null:
 		_rib_buf.resize(MAX_RIBBON_SEGS * MM_STRIDE)
 		_rtmp_pts.resize(RIBBON_PTS + 1)
@@ -572,6 +590,11 @@ func _process(dt: float) -> void:
 			_ribbon_mi.multimesh.visible_instance_count = 0
 		return
 	_ensure_multimesh()
+	_step_acc += dt
+	if _step_acc < 1.0 / 60.0:
+		return
+	var step := minf(_step_acc, 0.05)
+	_step_acc = 0.0
 	var cam := get_viewport().get_camera_3d()
 	var q := clampi(Controls.graphics_quality, 0, 2)
 	var puff_dist := 65.0 if q == 0 else (100.0 if q == 1 else PUFF_MAX_CAM_DIST)
@@ -584,15 +607,15 @@ func _process(dt: float) -> void:
 			continue
 		var d2 := cam.global_position.distance_squared_to(pod.global_position) if cam != null else 0.0
 		var st: Dictionary = _state.get_or_add(pod, {slots = []})
-		if d2 > ribbon_d2:
+		if d2 > ribbon_d2 or (pod.ai and cam != null and d2 > 28.0 * 28.0 and cam.is_position_behind(pod.global_position)):
 			for r: SandRibbon in st.get("ribbons", []):
 				r.has_live = false
 			continue
 		st["near_puffs"] = d2 <= puff_d2
 		st["puff_interval"] = PUFF_EMIT_INTERVAL if (not pod.ai or d2 <= 75.0 * 75.0) else ai_puff_int
-		_kick(pod, st, dt)
-	_tick_ribbons(dt)
-	_tick_puffs(dt)
+		_kick(pod, st, step)
+	_tick_ribbons(step)
+	_tick_puffs(step)
 
 
 ## 0x46fd60 + Galactic-Racer-style long continuous ground sand wake behind engine nozzles.

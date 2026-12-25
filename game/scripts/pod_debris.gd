@@ -97,7 +97,7 @@ static func build(source: Node3D, velocity: Vector3, mask: int,
 		# Debris can hit the road, but must never become a road for the pod's ground rays.
 		body.collision_layer = 0
 		body.collision_mask = mask
-		body.continuous_cd = true
+		body.continuous_cd = false
 		body.transform = frame.translated_local(centre)
 		var visual := MeshInstance3D.new()
 		visual.mesh = mesh
